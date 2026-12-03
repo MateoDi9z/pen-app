@@ -1,10 +1,15 @@
 pub mod error;
 pub mod fsutil;
+pub mod git;
 pub mod paths;
 pub mod progress;
+pub mod snapshot;
+pub mod walk;
 #[cfg(test)]
 pub mod testutil;
 
 pub use error::{EngineError, Result};
 pub use paths::{RepoPaths, guard};
 pub use progress::{Cancel, Phase, Progress, ProgressFn};
+pub use snapshot::{Kind, Snapshot};
+pub use walk::{Excludes, WalkOutput, walk};
