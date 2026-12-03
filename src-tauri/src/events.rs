@@ -53,20 +53,36 @@ pub enum Event {
 #[cfg(test)]
 pub mod testing {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
 
     #[derive(Default)]
-    pub struct FakeSink(pub Mutex<Vec<Event>>);
+    pub struct FakeSink(pub Mutex<Vec<Event>>, pub Condvar);
 
     impl Sink for FakeSink {
         fn emit(&self, ev: Event) {
             self.0.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+            self.1.notify_all();
         }
     }
 
     impl FakeSink {
         pub fn events(&self) -> Vec<Event> {
             self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+
+        /// Espera hasta que `pred` valga sobre los eventos o venza `timeout`; sin dormir a ciegas.
+        pub fn wait_until(&self, timeout: Duration, pred: impl Fn(&[Event]) -> bool) -> bool {
+            let end = Instant::now() + timeout;
+            let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !pred(&g) {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return false;
+                }
+                g = self.1.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            true
         }
     }
 }

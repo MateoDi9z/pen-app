@@ -4,6 +4,7 @@ pub mod events;
 pub mod library;
 pub mod setup;
 pub mod state;
+pub mod worker;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
