@@ -1,0 +1,432 @@
+# PENAPP — diseño v1
+
+> Estado: **aprobado** · 2026-12-03
+
+## 1. Qué es y por qué
+
+Todo el desarrollo vive en un pendrive. La Mac tiene poco disco (228 GB, ~17 GB libres hoy) y
+trabajar directo sobre el USB es lento. PENAPP es una app de escritorio para macOS que tiene la
+biblioteca de proyectos (Lemipay, R3AL, …) y, con un click, **trae** repos del pendrive a la Mac
+para trabajar y los **devuelve** al pendrive al terminar, liberando el espacio de la Mac.
+
+Un proyecto tiene nombre, logo y varios repos (distintos lenguajes y package managers). Se puede
+traer/devolver un repo, varios o todos.
+
+## 2. Objetivos
+
+- Biblioteca de proyectos cargada a mano: nombre, logo, carpeta, repos adentro.
+- Traer / devolver uno, varios o todos los repos de un proyecto, con un click.
+- **Rápido**: no copiar lo que se regenera (`node_modules`, `target`, …); al devolver, copiar solo
+  lo que cambió; copiar en paralelo.
+- Al traer, **preparar el repo solo**: instalar dependencias / compilar en segundo plano para
+  arrancar a trabajar con todo puesto.
+- **Viaja todo** salvo las carpetas de dependencias y cachés regenerables: código, `.git`, `.env`
+  con credenciales, archivos sin commitear, archivos que git ignora, lo que sea. Esa es la
+  diferencia con pushear y borrar el repo.
+- Las dependencias viven solo en la Mac: al traer se borran del pendrive y se generan en la Mac con
+  el lockfile congelado. En el pendrive nunca se instalan.
+- Soporta git worktrees.
+- Si el pendrive no está conectado, avisa; nunca falla ni se cuelga.
+- Liviana: casi cero consumo en reposo (la app queda abierta todo el día).
+- UI simple con feedback: izquierda lo que está en la Mac, derecha lo que está en el pendrive.
+- Rutas raíz de la Mac y del pendrive configurables.
+
+## 3. Fuera de alcance en v1 (para después)
+
+- **Gestor de `.env` / secretos.** En v1 los `.env` viajan como cualquier archivo.
+- **Compresión / archivado** de proyectos que no se usan seguido. El estado de un repo se modela
+  como enum para poder sumar `Archivado` después sin reescribir.
+- **Varios pendrives.** El modelo ya guarda una lista de discos y cada proyecto apunta a uno; la UI
+  de v1 muestra uno solo.
+- Botón "guardar en el pendrive sin devolver" (backup a mitad del día). Sale casi gratis con el
+  motor de v1; se agrega después si hace falta.
+- Windows / Linux. Operaciones de git (commit, push). Sync entre varias computadoras.
+
+## 4. Lo que nunca puede pasar
+
+- **Perder datos.** El origen nunca se borra hasta verificar la copia en el destino. Nunca se pisa
+  en silencio un cambio hecho del otro lado.
+- **Pisar una carpeta de la Mac que la app no creó.**
+- **Borrar algo fuera de la ruta exacta del repo** (ver guardas en §9).
+- Colgarse o romperse si se desconecta el pendrive, incluso a mitad de una copia.
+- Consumir CPU en reposo (nada de polling).
+
+## 5. Contexto real (medido el 2026-12-03)
+
+- Mac: Apple Silicon (arm64), APFS, ~17 GB libres. Rust 1.94, tauri-cli 2.11.4, bun 1.4, pnpm 11,
+  node 24 (vía nvm), yarn (vía nvm), git 2.54. Zig no está instalado. `rsync` es `openrsync`.
+- Pendrive `MateSanDisk`: APFS por USB, 123 GB, 84 GB libres. Proyectos en
+  `/Volumes/MateSanDisk/pen-proyects/<Proyecto>/…`.
+- Lemipay ocupa 20 GB; R3AL 9.6 GB. **La mayoría es regenerable**: `Lemipay/core/server/target`
+  9.7 GB, `Lemipay/core/.worktrees` 8.5 GB (worktrees con sus propios `target`/`node_modules`),
+  varios `node_modules` de 1–2 GB. Sin eso, Lemipay/core baja a unos cientos de MB.
+- Recorrer el pendrive con `node_modules`/`target` adentro tarda minutos (`du` superó 2 min): el
+  costo está en la cantidad de archivos, no en los bytes.
+- Repos anidados: R3AL tiene `web/frontend`, `web/backend`, `services/api`, … (13 repos en total).
+- Package managers presentes: bun, cargo, yarn 1.22 (clásico, sin `.yarnrc.yml`), pnpm. Un repo
+  (`R3AL/services/whitelabel-demo-builder`) tiene `pnpm-lock.yaml` **y** `bun.lock`.
+- Los lockfiles no siempre están en la raíz del repo: `Lemipay/core/server/Cargo.lock`,
+  `Lemipay/core/client/bun.lock`.
+- Worktrees en `<repo>/.worktrees/<nombre>`. Git guarda rutas absolutas en los dos sentidos
+  (`<worktree>/.git` y `<repo>/.git/worktrees/<n>/gitdir`); las de `Lemipay/app` ya están rotas
+  (apuntan a `~/Faculty/...`).
+- Ya existe `~/Projects/Lemipay/infra` en la Mac, además de la copia en el pendrive.
+
+## 6. Enfoques considerados
+
+**Lenguaje: Rust (elegido) vs Zig.** La velocidad de copia la pone el USB, no el lenguaje: los dos
+saturan el disco. Lo que acelera es copiar menos y en paralelo. Tauri es Rust; en Zig no hay nada
+maduro equivalente para la ventana. Zig está antes de 1.0 y rompe código entre versiones; Rust
+tiene librerías probadas para todo lo que hace falta. Que Zig compile más rápido solo afecta a
+compilar esta app, no a los proyectos del usuario.
+
+**Motor de sincronización:**
+
+- **A. Motor propio en Rust con "foto" del préstamo (elegido).** Al traer se guarda la lista de
+  archivos con tamaño, fecha y permisos. Al devolver se compara foto, Mac y pendrive: se copia lo
+  que cambió en la Mac, se borra lo borrado, y si el pendrive cambió mientras tanto se frena y se
+  pregunta. Escritura atómica por archivo, verificación antes de borrar, progreso exacto.
+- **B. `rsync` del sistema.** Menos código, pero macOS trae `openrsync` (protocolo 29, menos
+  opciones), el progreso hay que parsearlo de texto y no detecta conflictos: pisa sin avisar.
+- **C. Git (push/pull a un repo en el pendrive).** Descartado: no lleva `.env`, archivos sin
+  commitear ni stashes.
+
+## 7. Modelo
+
+- **Raíces** (configurables): `mac_root` (default `~/Projects`) y, por disco, `drive.root`
+  (default `/Volumes/MateSanDisk/pen-proyects`).
+- **Disco**: `{ id, nombre, root }`. v1: uno.
+- **Proyecto**: `{ id, nombre, logo, drive_id, dir }`. `dir` es relativo y vale igual en los dos
+  lados (default = nombre). Ej.: Lemipay → `~/Projects/Lemipay` ↔
+  `/Volumes/MateSanDisk/pen-proyects/Lemipay`.
+- **Repo**: `{ path }` relativo al proyecto (`core`, `web/frontend`; `.` si el proyecto entero es
+  un solo repo) + overrides de preparación (§12). Rutas: `M = mac_root/dir/path`,
+  `D = drive.root/dir/path`.
+- Un "repo" es normalmente una carpeta con `.git`, pero se permite agregar cualquier carpeta.
+- Los archivos sueltos en la carpeta del proyecto que no pertenecen a ningún repo no viajan.
+
+**Agregar proyecto:** nombre, logo (imagen que se copia a los datos de la app; si no hay, iniciales
+con color) y carpeta. La app escanea la carpeta en los dos lados (profundidad ≤ 4, sin entrar a
+carpetas excluidas ni dentro de un repo ya encontrado) y propone los repos encontrados; el usuario
+marca cuáles. Botón "volver a escanear" para sumar repos nuevos de cualquiera de los dos lados.
+
+## 8. Estados de un repo
+
+| Estado | Significa |
+|---|---|
+| `EnPendrive` | Existe solo en el pendrive. Se puede traer. |
+| `EnMac` | Prestado: el pendrive conserva su copia; la Mac tiene la de trabajo y hay una foto. |
+| `EnAmbos` | Existe en los dos lados y la app no lo prestó (estado inicial o post-crash). El usuario elige. |
+| `Faltante` | La app esperaba encontrarlo en un lado y no está. Se muestra y se resuelve. |
+
+Más estados transitorios de UI: en cola, copiando, verificando, preparando, falló, conflicto.
+
+**Resolución de `EnAmbos`:**
+- *Quedarme con la de la Mac* → pasa a `EnMac` con foto = estado actual del pendrive. Al devolver,
+  el pendrive queda espejo de la Mac copiando solo las diferencias.
+- *Quedarme con la del pendrive* → la carpeta de la Mac va a la **Papelera** de macOS; pasa a
+  `EnPendrive`.
+
+Un repo que existe solo en la Mac (creado ahí) es `EnMac` con foto vacía: devolverlo copia todo.
+
+**Reconciliación al arrancar la app** (cubre cualquier corte a mitad de operación):
+- estado `EnPendrive` pero existe `M` → `EnAmbos`.
+- estado `EnMac` pero no existe `M` y sí `D` → `EnPendrive` (con aviso).
+- se borran restos de `mac_root/.penapp/` (`incoming/`, `trash/`) y temporales `*.penapp-tmp`.
+
+## 9. Traer (pendrive → Mac)
+
+1. **Chequeos:** pendrive conectado; `M` no existe (si existe → `EnAmbos`); espacio (§15).
+2. **Recorrer `D`** con exclusiones (§11). El resultado es la **foto** `S`: por entrada, ruta
+   relativa, tipo (archivo / carpeta / symlink), tamaño, mtime en ns, permisos, destino del symlink.
+3. **Copiar** a `mac_root/.penapp/incoming/<uuid>` (mismo volumen que `M`), en paralelo.
+   Symlinks se copian como symlinks (nunca se siguen). Se preservan permisos y mtime exacto (mtime
+   se setea explícitamente; es la base de la detección de cambios).
+4. **Verificar**: recorrer la copia y comparar contra `S`. Si un archivo cambió durante la copia
+   (alguien lo estaba escribiendo), reintentarlo una vez; si sigue, fallar con mensaje claro.
+5. **Renombrar** `incoming/<uuid>` → `M` (atómico: `M` aparece solo cuando está completo).
+6. **Worktrees**: reparar enlaces (§13) antes de dar el repo por listo.
+7. Guardar `S` y marcar `EnMac`.
+8. Encolar la **preparación** (§12). El repo ya se puede abrir; la preparación corre aparte.
+9. **Limpiar el pendrive:** con el repo ya listo en la Mac, se borran del pendrive sus carpetas
+   regenerables (§11), en segundo plano y con la prioridad más baja (borrar cientos de miles de
+   archivos en USB tarda minutos). Si se corta (pendrive desconectado, "devolver" de ese repo), se
+   retoma la próxima vez que se traiga. No afecta la foto ni los conflictos: esas carpetas nunca se
+   comparan.
+
+Cancelar antes del paso 5: se borra `incoming/<uuid>`; el pendrive no se tocó.
+
+## 10. Devolver (Mac → pendrive)
+
+Notación: `S` = foto, `M` = estado actual de la Mac, `D` = estado actual del pendrive (los dos
+recorridos con las mismas exclusiones). Dos entradas son iguales si coinciden tipo y, según el tipo:
+archivo → tamaño + mtime + permisos; symlink → destino; carpeta → existe.
+
+1. **Chequeos:** pendrive conectado; si hay una preparación corriendo para ese repo, se cancela
+   (previa confirmación).
+2. Recorrer `M` y `D`.
+3. **Clasificar** cada ruta de `S ∪ M ∪ D`:
+   - `M[p] == D[p]` → nada que hacer.
+   - `D[p] == S[p]` → cambio hecho en la Mac → aplicar `M[p]` sobre el pendrive (crear, actualizar
+     o borrar).
+   - si no → **conflicto**: el pendrive cambió desde que se trajo y no coincide con la Mac.
+
+   La regla `M == D → nada` hace que un "devolver" interrumpido se pueda reintentar y siga donde
+   quedó, sin conflictos falsos.
+4. **Conflictos:** si hay alguno, no se aplica nada. Se muestra la lista (ruta y qué pasó en cada
+   lado) con dos opciones:
+   - *Usar la versión de la Mac*: antes de pisar, se copian las versiones del pendrive de esos
+     archivos a `drive.root/.penapp/conflictos/<proyecto>/<repo>/<fecha>/` y después se aplica.
+   - *Cancelar*: no cambia nada; el repo sigue en la Mac.
+5. **Aplicar** sobre el pendrive: carpetas nuevas → archivos (cada uno se escribe en
+   `.<nombre>.penapp-tmp` en la misma carpeta y se renombra encima) → symlinks → borrados de
+   archivos → borrados de carpetas (más profundas primero).
+6. **Durabilidad:** `fsync` por archivo escrito y un `F_FULLFSYNC` al final (sin esto el pendrive
+   puede tener datos en su caché aunque la escritura "terminó").
+7. **Verificar:** recorrer `D` de nuevo y exigir `D == M` en todo. Si no, error: no se borra nada
+   de la Mac y el repo sigue `EnMac`.
+8. **Liberar la Mac:** renombrar `M` → `mac_root/.penapp/trash/<uuid>` (instantáneo), marcar
+   `EnPendrive`, borrar la foto, y borrar `trash/<uuid>` en segundo plano.
+9. **Worktrees:** reparar enlaces en `D` (§13).
+
+Si se desconecta el pendrive a mitad: se aborta, el repo sigue `EnMac` y la copia de la Mac está
+intacta. El pendrive puede quedar con parte de los archivos ya actualizados (cada uno completo,
+nunca a medias); reintentar termina el trabajo.
+
+**Guardas de borrado** (con tests): solo se borra/mueve una ruta si (a) es exactamente la `M` o `D`
+calculada del repo, o (b) es un archivo/carpeta dentro de esa ruta que el motor decidió tocar
+(cambios de §10, carpetas regenerables de §9 paso 9). Además tiene que estar estrictamente dentro
+de la raíz correspondiente (nunca igual a la raíz) y no contener `..`. Cualquier otra cosa es un
+bug y aborta.
+
+Limitación aceptada: un cambio que deja el archivo con el mismo tamaño, la misma mtime y los mismos
+permisos no se detecta (en la práctica no pasa: editar cambia la mtime). No se comparan hashes.
+
+## 11. Exclusiones
+
+**Regla general: viaja todo**, esté o no trackeado por git (`.env`, archivos sin commitear,
+archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de esta lista:
+
+- **Carpetas regenerables** (lista editable en ajustes), en cualquier nivel. Por defecto, solo
+  dependencias y cachés que se regeneran solas: `node_modules`, `target`, `.venv`, `venv`,
+  `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`,
+  `.parcel-cache`, `.vite`. Salidas de build como `dist/`, `build/` o `coverage/` **viajan**.
+- **Regla de seguridad:** una carpeta de la lista se saltea **solo si git no trackea nada adentro**
+  (`git ls-files` del repo o worktree que la contiene). Así nunca falta en la Mac algo versionado
+  y `git status` no muestra borrados fantasma. En carpetas sin git, la lista se aplica tal cual.
+- **Archivos que nunca viajan:** `.DS_Store` (Finder lo reescribe solo y generaría conflictos
+  falsos) y los temporales `*.penapp-tmp`.
+- Las carpetas excluidas no se copian ni se comparan. **Al traer, se borran del pendrive** (§9
+  paso 9) y la preparación las genera en la Mac (§12). Al devolver, se van con la copia de la Mac.
+  En el pendrive nunca se instalan dependencias.
+
+## 12. Preparar (instalar / compilar)
+
+- **Los pasos los define el usuario, por repo.** Cada repo tiene una lista ordenada de pasos
+  `{ carpeta relativa, comando }` (ej. Lemipay/core: `client` → `bun install --frozen-lockfile`,
+  `server` → `cargo build --locked`). Ahí entra cualquier cosa que haga falta además de instalar
+  (`just setup`, generar código, etc.). Un repo sin pasos no se prepara.
+- **La app sugiere, el usuario confirma.** Al agregar un repo, la app busca lockfiles (hasta
+  profundidad 3, sin entrar a excluidas ni a worktrees) y precarga los pasos con la tabla de abajo.
+  El usuario los revisa, edita, borra o agrega antes de guardar. **Nunca se corre un comando que el
+  usuario no vio.** Botón "volver a sugerir" en la edición del repo.
+
+  ```
+  Lemipay › core · pasos al traer (en orden, en la Mac)
+    carpeta   comando
+    client    bun install --frozen-lockfile        ✕
+    server    cargo build --locked                 ✕
+    + agregar paso
+  ☑ correr también en cada worktree
+  ```
+
+- **Worktrees:** si el repo tiene la opción marcada (por defecto sí), los mismos pasos corren en cada
+  worktree, con las mismas carpetas relativas (si la carpeta no existe en ese worktree, se saltea).
+
+  Sugerencias por lockfile:
+
+  | Lockfile | Comando |
+  |---|---|
+  | `pnpm-lock.yaml` | `pnpm install --frozen-lockfile` |
+  | `bun.lock` / `bun.lockb` | `bun install --frozen-lockfile` |
+  | `yarn.lock` | `yarn install --frozen-lockfile` (yarn 1) · `yarn install --immutable` (si hay `.yarnrc.yml`, yarn ≥ 2) |
+  | `package-lock.json` | `npm ci` |
+  | `Cargo.lock` | `cargo build --locked` |
+  | `uv.lock` | `uv sync --locked` |
+  | `poetry.lock` | `poetry install` |
+  | `go.sum` | `go mod download` |
+
+  Las sugerencias usan siempre el lockfile congelado: nunca se modifica el lockfile. Si no coincide
+  con el manifiesto (`package.json`, `Cargo.toml`, …), el paso falla y el error lo dice así ("el
+  lockfile no coincide con package.json: actualizalo a mano").
+
+  Si una carpeta tiene varios lockfiles JS, la sugerencia usa el campo `packageManager` de
+  `package.json`; si no hay, el lockfile modificado más recientemente.
+- **PATH:** una app de macOS abierta desde el Dock no hereda el PATH del shell (nvm, bun, cargo
+  viven ahí). Al iniciar, obtener el PATH con `$SHELL -ilc 'printf %s "$PATH"'` y usarlo para
+  todos los comandos.
+- **Cola global, un paso a la vez** (evita que tres `cargo build` maten la Mac). Orden: el de
+  llegada; dentro de un repo, sus pasos en orden, primero en el checkout principal y después en los
+  worktrees. Si un paso falla, se frenan los siguientes de ese repo.
+- Salida en vivo en la UI (últimas líneas) y completa en un archivo de log. Estado por repo:
+  `preparando 1/3`, `listo`, `falló (ver log)` con botón reintentar. Que falle la preparación no
+  cambia dónde está el repo.
+- Si falta la herramienta (ej. `yarn` no está), el error lo dice con esas palabras.
+
+## 13. Worktrees
+
+- Los worktrees que están dentro del repo (ej. `.worktrees/ui-v3`) viajan con él; sus carpetas
+  regenerables se excluyen igual.
+- Después de cada movida, en el destino: `git -C <repo> worktree repair <ruta de cada worktree>`,
+  que arregla los dos sentidos del enlace. Se hace **antes** de dar el repo por listo: hasta ese
+  momento el `.git` del worktree copiado apunta al repo del pendrive y git operaría sobre el otro
+  lado.
+- No se cambia la config de git del usuario (nada de `worktree.useRelativePaths`).
+- Worktrees que viven fuera del repo no se gestionan (se avisa si `git worktree list` los muestra).
+
+## 14. Detección del pendrive
+
+- Conectado = existe la carpeta `drive.root`.
+- Vigilar `/Volumes` con FSEvents (crate `notify`, no recursivo): al montar/desmontar, re-chequear y
+  avisar a la UI. Cero polling.
+- Volver a chequear justo antes de cada operación.
+- Si el volumen está montado pero falta la carpeta: "No encuentro `pen-proyects` en MateSanDisk"
+  con acceso directo a ajustes.
+- Sin pendrive: la columna derecha se ve deshabilitada con el aviso; lo que está en la Mac sigue
+  visible y usable; los botones de mover quedan deshabilitados con el motivo.
+- Desconexión a mitad de copia: los errores de E/S abortan rápido con mensaje claro (§10).
+
+## 15. Espacio libre
+
+- Mostrar espacio libre en el encabezado de cada columna (se actualiza tras cada operación y en cada
+  evento de disco, sin polling).
+- **Traer:** bytes a copiar (de la foto) + 1 GB de margen ≤ libre en la Mac; si no, se bloquea con
+  los números a la vista. Si después de copiar quedarían menos de 5 GB, avisar que la instalación de
+  dependencias podría no entrar.
+- **Devolver:** bytes a escribir ≤ libre en el pendrive + margen.
+
+## 16. UI
+
+```
+┌───────────────────────────────────────────────────────────────────────────┐
+│ PENAPP                         ● MateSanDisk conectado    + Proyecto    ⚙ │
+├──────────────────────────────────┬────────────────────────────────────────┤
+│ EN ESTA MAC · 17 GB libres       │ MATESANDISK · 84 GB libres             │
+│                                  │                                        │
+│ ┌─[L]─ Lemipay ──────────────┐   │ ┌─[R]─ R3AL ──────────────── 9 repos ┐ │
+│ │ ☑ core      ● listo        │   │ │ ☐ web/frontend                     │ │
+│ │ ☑ app       ◐ bun install… │   │ │ ☐ web/backend                      │ │
+│ │ ☐ Todos     [ Devolver → ] │   │ │ ☐ services/api           …         │ │
+│ └────────────────────────────┘   │ │ ☐ Todos        [ ← Traer ]         │ │
+│                                  │ └────────────────────────────────────┘ │
+│                                  │ ┌─[L]─ Lemipay ───────────── 2 repos ┐ │
+│                                  │ │ ☐ docs   ☐ infra   [ ← Traer ]     │ │
+│                                  │ └────────────────────────────────────┘ │
+├──────────────────────────────────┴────────────────────────────────────────┤
+│ Copiando Lemipay/core → Mac  ███████░░░  142 MB / 210 MB · 85 MB/s · 1s  ✕ │
+│ En cola: Lemipay/app                                          ver logs ▾  │
+└───────────────────────────────────────────────────────────────────────────┘
+```
+
+- **Izquierda: en esta Mac. Derecha: en el pendrive.** Cada proyecto es una tarjeta con logo,
+  nombre y sus repos de ese lado. Un proyecto con repos repartidos aparece en las dos columnas, cada
+  tarjeta con los suyos.
+- Cada repo: checkbox + estado. "Todos" marca todos. El botón de la tarjeta mueve los marcados (o
+  todos si no hay ninguno marcado) al otro lado.
+- **Barra de actividad** abajo: operación actual con progreso (archivos, bytes, MB/s, tiempo
+  restante, cancelar), cola, y panel de logs desplegable con la salida de la preparación.
+- Conflictos y `EnAmbos` se resuelven en un diálogo con la lista de archivos y las opciones de §8/§10.
+- Editar proyecto: nombre, logo, carpeta, repos (re-escanear) y los pasos de preparación de cada
+  repo (§12).
+- Ajustes: `mac_root`, disco (nombre, ruta), lista de exclusiones.
+- Tema claro/oscuro según macOS. Textos en español.
+- Notificación del sistema al terminar una operación si la ventana no tiene foco.
+
+## 17. Errores y feedback
+
+- Todo error se muestra en español, diciendo qué pasó, si se perdió algo (casi siempre "no se tocó
+  nada") y qué hacer. Nunca un stack trace.
+- Una operación a la vez sobre el disco (cola global de transferencias). Dentro de una, los archivos
+  se copian en paralelo.
+- Eventos de progreso hacia la UI limitados (~10 por segundo).
+
+## 18. Consumo en reposo
+
+- En reposo el backend no hace nada salvo el watcher de `/Volumes` (FSEvents, costo ~0).
+- La UI no tiene timers ni animaciones cuando no hay actividad.
+- El costo fijo es el WebView de Tauri (decenas de MB de RAM); la CPU en reposo debe ser ~0 %.
+
+## 19. Stack
+
+- **Tauri 2 + Rust** (edition 2024). Frontend **Svelte 5 + TypeScript + Vite** (sin SvelteKit),
+  **bun** como package manager.
+- El motor (`engine`) es Rust puro, sin dependencias de Tauri, para testearlo con `cargo test`.
+  Reporta progreso por callback/canal; los comandos de Tauri lo envuelven y usan `ipc::Channel`.
+- Crates previstos: `serde`/`serde_json`, `rayon` (copia paralela), un walker (`walkdir` o `jwalk`
+  si recorrer en paralelo rinde más sobre USB: medir), `notify`, `libc` (`statfs`, `fsync`,
+  `F_FULLFSYNC`), `thiserror`, `trash`, `tempfile` (tests); plugins `dialog` y `notification`.
+- Copia de archivos: `std::fs::copy` (en macOS usa `fcopyfile`) + mtime explícito con
+  `File::set_times`.
+
+## 20. Persistencia
+
+En `~/Library/Application Support/<identifier>/`:
+- `config.json`: ajustes, discos, proyectos, repos y overrides de preparación.
+- `state.json`: estado de cada repo.
+- `snapshots/<proyecto>/<repo>.json`: fotos.
+- `logos/`, `logs/`.
+
+Toda escritura es atómica (archivo temporal + rename). Cambiar `mac_root` o `drive.root` solo se
+permite si no hay repos `EnMac`.
+
+## 21. Pruebas
+
+Del motor, con carpetas temporales (Mac y pendrive simulados), como mínimo:
+- traer + devolver ida y vuelta deja el pendrive idéntico (contenido, permisos, mtime, symlinks,
+  carpetas vacías);
+- exclusiones: se saltean las regenerables no versionadas; viajan `.env`, archivos ignorados por
+  git, un `dist/` sin versionar y un `node_modules` con algo versionado adentro; `.DS_Store` se
+  ignora;
+- limpieza al traer: borra del pendrive solo las carpetas regenerables no versionadas de ese repo,
+  y nada más; si se corta a mitad, la siguiente vez termina;
+- devolver propaga altas, cambios, borrados y `chmod +x`;
+- cambio en el pendrive durante el préstamo → conflicto; "usar la de la Mac" respalda y aplica;
+- devolver interrumpido a mitad → el reintento termina sin conflictos falsos;
+- guardas de borrado rechazan la raíz, rutas con `..` y rutas fuera de la raíz;
+- worktrees: después de traer, `git -C <worktree> status` funciona y apunta a la copia de la Mac;
+- reconciliación al arrancar para cada caso de §8;
+- sugerencia de pasos de preparación (lockfiles en subcarpetas, varios lockfiles JS);
+- los pasos corren en orden, en el checkout y en cada worktree, y un fallo frena los siguientes.
+
+## 22. Decisiones mías (para revisar)
+
+1. Raíces globales + carpeta relativa por proyecto (misma estructura en los dos lados). Sin ruta
+   absoluta distinta por proyecto en v1.
+2. La lista de regenerables por defecto tiene solo dependencias y cachés; `dist/`, `build/` y
+   `coverage/` viajan. Una carpeta de la lista igual viaja si git versiona algo adentro.
+   `.DS_Store` nunca viaja.
+3. Los pasos de preparación son por repo (no por proyecto), porque cada repo de un proyecto usa
+   otro lenguaje. Se sugieren por lockfile, el usuario confirma, corren también en los worktrees,
+   de a uno. Para Rust la sugerencia es `cargo build --locked` (debug).
+4. La limpieza de dependencias en el pendrive corre en segundo plano después de traer, para no
+   demorar ni el traer ni el devolver.
+5. Al devolver, la copia de la Mac se borra después de verificar (sin pasar por la Papelera, para
+   liberar espacio de verdad).
+6. Conflictos: todo o nada ("usar la de la Mac" con respaldo, o cancelar). Sin merge por archivo.
+7. Detección de cambios por tamaño + mtime + permisos, sin hashes.
+8. Svelte 5 + bun para la UI; notificación del sistema al terminar si la ventana no tiene foco.
+9. Una transferencia a la vez.
+
+## 23. A criterio de quien construye
+
+- Cantidad de hilos de copia y si el walker es paralelo (medir contra el pendrive real).
+- Formato interno de las fotos (JSON alcanza; cambiar si pesa).
+- Estilo visual fino, ícono de la app, textos exactos de errores.
+- Estructura interna de módulos más allá de "motor sin Tauri".
+
+## 24. Futuro
+
+- Gestor de `.env` / secretos.
+- Archivado comprimido de proyectos fríos en el pendrive (estado `Archivado`).
+- Varios pendrives (columna derecha por disco o pestañas).
+- "Guardar en el pendrive sin devolver".
