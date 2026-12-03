@@ -503,4 +503,78 @@ mod tests {
             ]
         );
     }
+
+    fn many_files(dir: &std::path::Path, n: usize) {
+        std::fs::create_dir_all(dir).unwrap();
+        for i in 0..n {
+            std::fs::write(dir.join(format!("f{i}.txt")), "x").unwrap();
+        }
+    }
+
+    fn started(ev: &[Event], kind: JobKind, repo: &str) -> usize {
+        ev.iter()
+            .filter(|e| matches!(e, Event::JobStarted { job } if job.kind == kind && job.repo.repo == repo))
+            .count()
+    }
+
+    #[test]
+    fn clean_is_preempted_by_transfer_and_resumes() {
+        let t = setup(&["a", "b"]);
+        many_files(&t.drive.join("a/node_modules/big"), 10000);
+        t.worker.enqueue(JobKind::Bring, key("a")).unwrap();
+        assert!(t.sink.wait_until(Duration::from_secs(60), |ev| started(ev, JobKind::Clean, "a") >= 1));
+        t.worker.enqueue(JobKind::Bring, key("b")).unwrap();
+        let done = t.sink.wait_until(Duration::from_secs(60), |ev| {
+            ev.iter().any(|e| matches!(e, Event::JobFinished { job, .. } if job.kind == JobKind::Clean && job.repo.repo == "a"))
+        });
+        assert!(done);
+        let fin = finished(&t.sink);
+        let order: Vec<_> = fin.iter().take(3).map(|(j, _)| (j.kind.clone(), j.repo.repo.clone())).collect();
+        assert_eq!(
+            order,
+            vec![
+                (JobKind::Bring, "a".to_string()),
+                (JobKind::Bring, "b".to_string()),
+                (JobKind::Clean, "a".to_string()),
+            ]
+        );
+        assert_eq!(started(&t.sink.events(), JobKind::Clean, "a"), 2);
+        let cleans: Vec<_> = fin.iter().filter(|(j, _)| j.kind == JobKind::Clean && j.repo.repo == "a").collect();
+        assert_eq!(cleans.len(), 1);
+        assert_eq!(cleans[0].1, JobResult::Ok);
+        assert!(!t.drive.join("a/node_modules").exists());
+        assert!(t.shared.lock().unwrap().state.repos["p/a"].pending_clean.is_empty());
+    }
+
+    #[test]
+    fn cancel_current_cancels_running_bring() {
+        let t = setup(&["core"]);
+        many_files(&t.drive.join("core/src"), 2000);
+        t.worker.enqueue(JobKind::Bring, key("core")).unwrap();
+        let copying = t.sink.wait_until(Duration::from_secs(20), |ev| {
+            ev.iter().any(|e| matches!(e, Event::Progress { progress, .. } if progress.phase == engine::Phase::Copying))
+        });
+        assert!(copying);
+        t.worker.cancel_current();
+        wait_finished(&t.sink, 1);
+        assert_eq!(finished(&t.sink)[0].1, JobResult::Cancelled);
+        assert!(!t.mac.join("core").exists());
+        assert_eq!(location(&t, "p/core"), Location::Drive);
+        let left = std::fs::read_dir(t.mac.parent().unwrap().join(".penapp/incoming")).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn remove_drops_queued_job() {
+        let t = setup(&["a", "b"]);
+        many_files(&t.drive.join("a/src"), 2000);
+        t.worker.enqueue(JobKind::Bring, key("a")).unwrap();
+        let b = t.worker.enqueue(JobKind::Bring, key("b")).unwrap();
+        t.worker.remove(b);
+        wait_finished(&t.sink, 1);
+        assert!(!t.sink.wait_until(Duration::from_secs(1), |ev| started(ev, JobKind::Bring, "b") > 0));
+        assert!(finished(&t.sink).iter().all(|(j, _)| j.repo.repo != "b" || j.kind != JobKind::Bring));
+        // la limpieza de A puede quedar pendiente; lo que importa es que B no está
+        assert!(t.worker.queue().iter().all(|j| j.repo.repo != "b"));
+    }
 }
