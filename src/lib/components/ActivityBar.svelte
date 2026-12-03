@@ -1,0 +1,66 @@
+<script lang="ts">
+  import * as api from '../api'
+  import { humanBytes } from '../format'
+  import { jobLabel, projectName, store } from '../store.svelte'
+
+  const words = { scanning: 'Revisando', copying: 'Copiando', verifying: 'Verificando', finishing: 'Terminando', cleaning: 'Limpiando pendrive' }
+  const a = $derived(store.activity)
+  const job = $derived(a?.job ?? store.current)
+
+  function eta(s: number) {
+    if (s < 1) return '< 1 s'
+    return s < 60 ? `${Math.round(s)} s` : `${Math.round(s / 60)} min`
+  }
+  const dir = (k: typeof a extends null ? never : NonNullable<typeof a>['job']['kind']) =>
+    k === 'bring' ? ' → Mac' : k === 'clean' ? '' : ' → pendrive'
+  const queued = (j: (typeof store.queue)[number]) =>
+    j.kind === 'clean' ? `limpiar ${jobLabel(j)}` : jobLabel(j)
+  const fail = (e: unknown) => store.notices.push(String(e))
+</script>
+
+<div class="bar">
+  <div class="row">
+    {#if job}
+      <span class="what">
+        {a ? words[a.progress.phase] : 'Preparando'}
+        {projectName(job.repo.project)}/{job.repo.repo}{dir(job.kind)}
+      </span>
+      {#if a}
+        <progress max={a.progress.bytes_total || 1} value={a.progress.bytes_done}></progress>
+        <span class="muted nums">
+          {humanBytes(a.progress.bytes_done)} / {humanBytes(a.progress.bytes_total)}
+          {#if a.speed > 0}· {humanBytes(a.speed)}/s{/if}
+          {#if a.eta !== null}· {eta(a.eta)}{/if}
+        </span>
+      {/if}
+      <button class="link" onclick={() => api.cancelCurrent().catch(fail)} aria-label="Cancelar">✕</button>
+    {:else}
+      <span class="muted">Sin actividad</span>
+    {/if}
+    <button class="link logs" onclick={() => (store.logs.open = !store.logs.open)}>
+      ver logs {store.logs.open ? '▴' : '▾'}
+    </button>
+  </div>
+  {#if store.queue.length}
+    <div class="row muted">
+      En cola:
+      {#each store.queue as j (j.id)}
+        <span class="q">
+          {queued(j)}
+          <button class="link" onclick={() => api.dequeue(j.id).catch(fail)} aria-label="Quitar de la cola">✕</button>
+        </span>
+      {/each}
+    </div>
+  {/if}
+</div>
+
+<style>
+  .bar { border-top: 1px solid var(--border); background: var(--surface); padding: 6px 16px; display: flex; flex-direction: column; gap: 4px; }
+  .row { display: flex; align-items: center; gap: 12px; min-height: 22px; }
+  .what { font-weight: 500; white-space: nowrap; }
+  progress { flex: 1; min-width: 80px; height: 4px; accent-color: var(--accent); }
+  .nums { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .muted { color: var(--muted); }
+  .logs { margin-left: auto; }
+  .q { display: inline-flex; gap: 4px; margin-right: 8px; }
+</style>

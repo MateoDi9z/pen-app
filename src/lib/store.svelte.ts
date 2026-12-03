@@ -1,4 +1,5 @@
 import * as api from './api'
+import { isPermissionGranted, requestPermission, sendNotification } from '@tauri-apps/plugin-notification'
 import type { Event, JobInfo, JobResult, Progress, RepoKey, View } from './api'
 
 export type Dialog =
@@ -27,7 +28,56 @@ export const store = $state({
   /** `<project>/<repo>` -> resultado del último trabajo terminado */
   lastResult: {} as Record<string, JobResult>,
   dialog: null as Dialog | null,
+  /** transferencia en curso con velocidad (B/s) y ETA (s); solo cambia al llegar `Progress` */
+  activity: null as { job: JobInfo; progress: Progress; speed: number; eta: number | null } | null,
+  /** panel de logs: abierto y repo elegido (`<project>/<repo>`) */
+  logs: { open: false, key: null as string | null },
+  /** permiso de notificaciones, cacheado tras pedirlo una vez */
+  notifGranted: null as boolean | null,
 })
+
+let sample: { jobId: number; bytes: number; t: number } | null = null
+
+function updateActivity(job: JobInfo, progress: Progress) {
+  const prev = store.activity?.job.id === job.id ? store.activity : null
+  let speed = prev?.speed ?? 0
+  if (progress.phase === 'copying') {
+    const now = performance.now()
+    if (sample?.jobId !== job.id) sample = { jobId: job.id, bytes: progress.bytes_done, t: now }
+    else if (now - sample.t >= 50) {
+      const inst = Math.max(0, progress.bytes_done - sample.bytes) / ((now - sample.t) / 1000)
+      speed = speed > 0 ? 0.3 * inst + 0.7 * speed : inst
+      sample = { jobId: job.id, bytes: progress.bytes_done, t: now }
+    }
+  }
+  const eta = progress.phase === 'copying' && speed > 0 ? Math.max(0, progress.bytes_total - progress.bytes_done) / speed : null
+  store.activity = { job, progress, speed, eta }
+}
+
+export function projectName(id: string) {
+  return store.view?.projects.find((p) => p.id === id)?.name ?? id
+}
+
+async function notify(job: JobInfo, result: JobResult) {
+  if (document.hasFocus()) return
+  const name = `${projectName(job.repo.project)}/${job.repo.repo}`
+  let body: string | null = null
+  if (result.type === 'error') body = result.message
+  else if (result.type === 'conflicts') body = `${name}: hay conflictos, resolvelos en PENAPP`
+  else if (result.type === 'ok' && job.kind === 'bring') body = `${name} ya está en la Mac`
+  else if (result.type === 'ok' && typeof job.kind === 'object') body = `${name} volvió al pendrive`
+  if (!body) return
+  try {
+    if (store.notifGranted === null) {
+      store.notifGranted = (await isPermissionGranted()) || (await requestPermission()) === 'granted'
+    }
+    if (store.notifGranted) sendNotification({ title: 'PENAPP', body })
+  } catch {
+    // sin notificaciones no pasa nada
+  }
+}
+
+export const jobLabel = (j: JobInfo) => `${projectName(j.repo.project)}/${j.repo.repo}`
 
 let inFlight = false
 let again = false
@@ -64,15 +114,23 @@ export function handleEvent(e: Event) {
     case 'progress':
       store.current ??= e.job
       store.progress[e.job.id] = e.progress
+      updateActivity(e.job, e.progress)
       break
     case 'job_started':
       store.current = e.job
+      sample = null
+      store.activity = null
       delete store.lastResult[keyOf(e.job.repo)]
       break
     case 'job_finished':
       delete store.progress[e.job.id]
       if (store.current?.id === e.job.id) store.current = null
+      if (store.activity?.job.id === e.job.id) store.activity = null
       store.lastResult[keyOf(e.job.repo)] = e.result
+      if (e.result.type === 'error') {
+        store.notices.push(`${projectName(e.job.repo.project)}/${e.job.repo.repo}: ${e.result.message}`)
+      }
+      notify(e.job, e.result)
       refresh()
       break
     case 'queue_changed':

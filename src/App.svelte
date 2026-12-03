@@ -4,6 +4,8 @@
   import Header from './lib/components/Header.svelte'
   import Column from './lib/components/Column.svelte'
   import Toasts from './lib/components/Toasts.svelte'
+  import LogsPanel from './lib/components/LogsPanel.svelte'
+  import ActivityBar from './lib/components/ActivityBar.svelte'
 
   onMount(() => {
     start()
@@ -29,6 +31,8 @@
       <Column side="drive" />
     </main>
   {/if}
+  <LogsPanel />
+  <ActivityBar />
   <Toasts />
 </div>
 
