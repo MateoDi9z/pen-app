@@ -1,5 +1,6 @@
 pub mod config;
 pub mod engine;
+pub mod library;
 pub mod state;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
