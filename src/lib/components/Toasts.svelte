@@ -1,0 +1,19 @@
+<script lang="ts">
+  import { dismissNotice, store } from '../store.svelte'
+</script>
+
+{#if store.notices.length}
+  <div class="toasts">
+    {#each store.notices as n, i (i)}
+      <div class="toast">
+        <span>{n}</span>
+        <button class="link" onclick={() => dismissNotice(i)} aria-label="Cerrar">✕</button>
+      </div>
+    {/each}
+  </div>
+{/if}
+
+<style>
+  .toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; max-width: 360px; }
+  .toast { display: flex; gap: 8px; justify-content: space-between; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 16px; }
+</style>

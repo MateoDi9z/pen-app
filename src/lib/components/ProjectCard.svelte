@@ -1,0 +1,120 @@
+<script lang="ts">
+  import { convertFileSrc } from '@tauri-apps/api/core'
+  import { enqueue, type ProjectView, type RepoView } from '../api'
+  import { keyOf, refresh, store } from '../store.svelte'
+
+  let { project, side, repos, disabled }: {
+    project: ProjectView
+    side: 'mac' | 'drive'
+    repos: RepoView[]
+    disabled: boolean
+  } = $props()
+
+  const skey = $derived(`${side}:${project.id}`)
+  const fits = (r: RepoView) => r.location === (side === 'mac' ? 'mac' : 'drive')
+  const eligible = $derived(repos.filter(fits).map((r) => r.path))
+  const marked = $derived(store.selection[skey] ?? [])
+  const allMarked = $derived(eligible.length > 0 && eligible.every((p) => marked.includes(p)))
+  const initials = $derived(project.name.trim().slice(0, 2).toUpperCase())
+  const hue = $derived([...project.name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 0))
+
+  function toggle(path: string) {
+    store.selection[skey] = marked.includes(path) ? marked.filter((p) => p !== path) : [...marked, path]
+  }
+  const toggleAll = () => (store.selection[skey] = allMarked ? [] : [...eligible])
+
+  async function move() {
+    const picked = eligible.filter((p) => marked.includes(p))
+    const paths = picked.length ? picked : eligible
+    try {
+      await enqueue(side === 'mac' ? { return: { use_mac: false } } : 'bring', project.id, paths)
+      store.selection[skey] = []
+    } catch (e) {
+      store.notices.push(String(e))
+    }
+    refresh()
+  }
+
+  function status(r: RepoView): { text: string; title?: string; action?: () => void } {
+    const key = keyOf({ project: project.id, repo: r.path })
+    const cur = store.current
+    if (cur && keyOf(cur.repo) === key) {
+      if (cur.kind === 'clean') return { text: 'limpiando pendrive' }
+      const p = store.progress[cur.id]
+      if (!p || p.phase === 'scanning') return { text: 'revisando…' }
+      if (p.phase === 'copying')
+        return { text: `copiando ${p.bytes_total ? Math.floor((p.bytes_done / p.bytes_total) * 100) : 0} %` }
+      if (p.phase === 'verifying') return { text: 'verificando…' }
+      if (p.phase === 'cleaning') return { text: 'limpiando pendrive' }
+      return { text: 'terminando…' }
+    }
+    if (store.queue.some((j) => j.kind !== 'clean' && keyOf(j.repo) === key)) return { text: 'en cola' }
+    if (r.location === 'both')
+      return { text: 'en los dos lados — elegir', action: () => (store.dialog = { kind: 'both', project: project.id, repo: r.path }) }
+    if (r.location === 'missing') return { text: 'no encontrado' }
+    const last = store.lastResult[key]
+    if (last?.type === 'error') return { text: `falló: ${last.message}`, title: last.message }
+    if (side === 'mac') {
+      const s = r.setup
+      if (s.type === 'running') return { text: `preparando ${s.step}/${s.total} · ${s.cmd}` }
+      if (s.type === 'queued') return { text: 'preparación en cola' }
+      if (s.type === 'failed')
+        return { text: 'falló — ver log', title: s.message, action: () => (store.dialog = { kind: 'log', project: project.id, repo: r.path }) }
+      return { text: 'listo' }
+    }
+    return { text: '' }
+  }
+</script>
+
+<article>
+  <div class="head">
+    {#if project.logo}
+      <img src={convertFileSrc(project.logo)} alt="" />
+    {:else}
+      <span class="logo" style:background="hsl({hue} 45% 45%)">{initials}</span>
+    {/if}
+    <strong>{project.name}</strong>
+    <span class="muted">{repos.length} {repos.length === 1 ? 'repo' : 'repos'}</span>
+  </div>
+  {#each repos as r (r.path)}
+    {@const st = status(r)}
+    <div class="row">
+      <label>
+        <input type="checkbox" disabled={!fits(r)} checked={marked.includes(r.path)} onchange={() => toggle(r.path)} />
+        <span>{r.path}</span>
+      </label>
+      {#if st.action}
+        <button class="link" title={st.title} onclick={st.action}>{st.text}</button>
+      {:else}
+        <span class="muted status" title={st.title}>{st.text}</span>
+      {/if}
+    </div>
+  {/each}
+  <div class="foot">
+    <label>
+      <input type="checkbox" disabled={!eligible.length} checked={allMarked} onchange={toggleAll} />
+      <span>Todos</span>
+    </label>
+    <button
+      class="primary"
+      disabled={disabled || !eligible.length}
+      title={disabled ? 'El pendrive no está conectado.' : !eligible.length ? 'No hay repos para mover.' : ''}
+      onclick={move}
+    >
+      {side === 'mac' ? 'Devolver →' : '← Traer'}
+    </button>
+  </div>
+</article>
+
+<style>
+  article { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 16px; display: flex; flex-direction: column; gap: 8px; }
+  .head, .row, .foot, label { display: flex; align-items: center; gap: 8px; }
+  .head strong { flex: 1; }
+  .row, .foot { justify-content: space-between; }
+  .row label { min-width: 0; }
+  .row label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .muted { color: var(--muted); }
+  img, .logo { width: 24px; height: 24px; border-radius: 6px; flex: none; object-fit: cover; }
+  .logo { display: grid; place-items: center; color: #fff; font-size: 11px; font-weight: 600; }
+</style>
