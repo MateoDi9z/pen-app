@@ -33,7 +33,7 @@ pub fn remove_tree(path: &Path, root: &Path, cancel: &Cancel) -> Result<()> {
                 } else {
                     fs::remove_file(&p).at(&p)?;
                     removed += 1;
-                    if removed % 256 == 0 {
+                    if removed.is_multiple_of(256) {
                         cancel.check()?;
                     }
                 }

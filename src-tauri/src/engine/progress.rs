@@ -27,7 +27,7 @@ pub enum Phase {
     Cleaning,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Progress {
     pub phase: Phase,
     pub files_done: u64,

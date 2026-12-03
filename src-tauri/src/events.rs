@@ -1,0 +1,72 @@
+use crate::engine::{Conflict, Progress};
+use crate::setup::SetupStatus;
+use serde::{Deserialize, Serialize};
+
+pub trait Sink: Send + Sync + 'static {
+    fn emit(&self, ev: Event);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RepoKey {
+    pub project: String,
+    pub repo: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
+    Bring,
+    Return { use_mac: bool },
+    Clean,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct JobInfo {
+    pub id: u64,
+    pub kind: JobKind,
+    pub repo: RepoKey,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum JobResult {
+    Ok,
+    Conflicts { conflicts: Vec<Conflict> },
+    Error { message: String },
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    Progress { job: JobInfo, progress: Progress },
+    JobStarted { job: JobInfo },
+    JobFinished { job: JobInfo, result: JobResult },
+    QueueChanged { queue: Vec<JobInfo> },
+    ReposChanged,
+    Notice { message: String },
+    SetupStatus { repo: RepoKey, status: SetupStatus },
+    SetupLog { repo: RepoKey, lines: Vec<String> },
+    DriveChanged,
+}
+
+#[cfg(test)]
+pub mod testing {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    pub struct FakeSink(pub Mutex<Vec<Event>>);
+
+    impl Sink for FakeSink {
+        fn emit(&self, ev: Event) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+        }
+    }
+
+    impl FakeSink {
+        pub fn events(&self) -> Vec<Event> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+    }
+}
