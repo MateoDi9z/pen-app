@@ -247,6 +247,20 @@ mod tests {
         assert_eq!((p.files_done, p.files_total, p.bytes_done, p.bytes_total), (2, 2, 6, 6));
         let _ = noop_progress();
     }
+    #[test] fn copy_all_recopies_and_updates_snapshot_when_source_differs() {
+        let (_t, r) = root();
+        let (s, d) = (r.join("s"), r.join("d"));
+        write(&s, "f.txt", "contenido real");
+        set_mtime(&s.join("f.txt"), 1_700_000_000, 5);
+        let real = kind_of(&s.join("f.txt")).unwrap();
+        let Kind::File { mode, .. } = real else { panic!("no es archivo") };
+        let mut snap = Snapshot::new();
+        snap.insert("f.txt".into(), Kind::File { size: 1, mtime_s: 42, mtime_ns: 0, mode });
+        copy_all(&s, &d, &mut snap, &["f.txt".to_string()], true, &noop_progress(), &Cancel::default()).unwrap();
+        assert_eq!(snap["f.txt"], real);
+        assert_eq!(kind_of(&d.join("f.txt")).unwrap(), real);
+        assert_eq!(fs::read(d.join("f.txt")).unwrap(), fs::read(s.join("f.txt")).unwrap());
+    }
     #[test] fn copy_all_rejects_path_missing_from_snapshot() {
         let (_t, r) = root();
         let mut snap = Snapshot::new();
