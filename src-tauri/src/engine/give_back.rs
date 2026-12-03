@@ -64,6 +64,16 @@ fn emit(progress: ProgressFn, phase: Phase) {
     progress(&Progress { phase, files_done: 0, files_total: 0, bytes_done: 0, bytes_total: 0 });
 }
 
+fn drive_root_present(p: &RepoPaths) -> Result<()> {
+    if p.drive_root.is_dir() {
+        return Ok(());
+    }
+    Err(EngineError::Io {
+        path: p.drive_root.clone(),
+        source: std::io::Error::new(std::io::ErrorKind::NotFound, "el pendrive no está disponible"),
+    })
+}
+
 fn is_dir(k: Option<&Kind>) -> Option<bool> {
     k.map(|k| matches!(k, Kind::Dir))
 }
@@ -79,6 +89,7 @@ pub fn give_back(
     progress: ProgressFn,
     cancel: &Cancel,
 ) -> Result<ReturnOutcome> {
+    drive_root_present(p)?;
     emit(progress, Phase::Scanning);
     let mut mac = walk(&p.mac, ex, cancel)?.snapshot;
     let drive = if p.drive.exists() {
@@ -122,6 +133,7 @@ pub fn give_back(
         return Err(EngineError::NoSpace { needed: bytes, free });
     }
     cancel.check()?;
+    drive_root_present(p)?;
     fs::create_dir_all(&p.drive).at(&p.drive)?;
 
     let mut removals: Vec<&String> = plan
@@ -370,5 +382,16 @@ mod tests {
         let r = give_back(&e.paths, &base, &Excludes::default(), ConflictPolicy::Stop, &bk, &cb, &Cancel::default());
         assert!(matches!(r, Err(EngineError::VerifyFailed(_))), "{r:?}");
         assert!(e.paths.mac.exists());
+    }
+
+    #[test]
+    fn return_with_missing_drive_root_is_io_error_not_conflicts() {
+        let (e, base) = lent(&[("a.txt", "a")]);
+        let away = std::path::PathBuf::from(format!("{}-x", e.paths.drive_root.display()));
+        fs::rename(&e.paths.drive_root, &away).unwrap();
+        let r = run(&e, &base, ConflictPolicy::Stop);
+        assert!(matches!(r, Err(EngineError::Io { .. })), "{r:?}");
+        assert!(e.paths.mac.exists());
+        assert!(!e.paths.drive_root.exists());
     }
 }

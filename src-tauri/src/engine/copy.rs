@@ -59,7 +59,10 @@ pub fn write_entry(src: &Path, dst: &Path, kind: &Kind, durable: bool) -> Result
         _ => {}
     }
     match kind {
-        Kind::Dir => fs::create_dir_all(dst).at(dst),
+        Kind::Dir => match fs::create_dir(dst) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dst_is_dir => Ok(()),
+            r => r.at(dst),
+        },
         Kind::Symlink { target } => {
             let tmp = tmp_path(dst);
             remove_leftover(&tmp);
@@ -94,6 +97,13 @@ pub fn copy_all(
             return Err(EngineError::Guard(format!("bug: {p} no está en la foto")));
         }
     }
+    // No se recrea una raíz de destino desaparecida (pendrive/carpeta perdidos).
+    if !dst_root.is_dir() {
+        return Err(EngineError::Io {
+            path: dst_root.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::NotFound, "la carpeta de destino no existe"),
+        });
+    }
     let mut sorted: Vec<&String> = paths.iter().collect();
     sorted.sort();
     for p in &sorted {
@@ -114,9 +124,6 @@ pub fn copy_all(
     items.par_iter().try_for_each(|(p, kind)| -> Result<()> {
         cancel.check()?;
         let (src, dst) = (src_root.join(p), dst_root.join(p));
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent).at(parent)?;
-        }
         write_entry(&src, &dst, kind, durable)?;
         let mut final_kind = (*kind).clone();
         if matches!(kind, Kind::File { .. }) {
@@ -232,6 +239,7 @@ mod tests {
     #[test] fn copy_all_creates_empty_dirs_and_reports_progress() {
         let (_t, r) = root();
         let (s, d) = (r.join("s"), r.join("d"));
+        fs::create_dir_all(&d).unwrap();
         write(&s, "a/1.txt", "uno");
         write(&s, "2.txt", "dos");
         fs::create_dir_all(s.join("vacia")).unwrap();
@@ -250,6 +258,7 @@ mod tests {
     #[test] fn copy_all_recopies_and_updates_snapshot_when_source_differs() {
         let (_t, r) = root();
         let (s, d) = (r.join("s"), r.join("d"));
+        fs::create_dir_all(&d).unwrap();
         write(&s, "f.txt", "contenido real");
         set_mtime(&s.join("f.txt"), 1_700_000_000, 5);
         let real = kind_of(&s.join("f.txt")).unwrap();
