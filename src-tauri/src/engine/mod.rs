@@ -1,3 +1,4 @@
+pub mod bring;
 pub mod copy;
 pub mod error;
 pub mod fsutil;
@@ -9,6 +10,7 @@ pub mod walk;
 #[cfg(test)]
 pub mod testutil;
 
+pub use bring::{BringOutput, bring};
 pub use copy::{copy_all, full_fsync, remove_path, write_entry};
 pub use error::{EngineError, Result};
 pub use paths::{RepoPaths, guard};
