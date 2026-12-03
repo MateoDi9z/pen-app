@@ -1,0 +1,155 @@
+<script lang="ts">
+  import { ask, open } from '@tauri-apps/plugin-dialog'
+  import { removeProject, saveProject, scanProject, setRepos, suggestSteps, type Step } from '../api'
+  import { refresh, store } from '../store.svelte'
+  import Modal from './Modal.svelte'
+  import StepsEditor from './StepsEditor.svelte'
+
+  type Item = { path: string; where: string; checked: boolean; steps: Step[]; wt: boolean }
+
+  const view = store.view!
+  const d = store.dialog
+  const existing = d?.kind === 'project' && d.id ? view.projects.find((p) => p.id === d.id) : undefined
+  let id = $state<string | null>(existing?.id ?? null)
+  let name = $state(existing?.name ?? '')
+  let dir = $state(existing?.dir ?? '')
+  let logo = $state<string | null>(null) // solo si se eligió una nueva
+  let items = $state<Item[]>(
+    (existing?.repos ?? []).map((r) => ({
+      path: r.path,
+      where: r.location === 'mac' ? 'Mac' : r.location === 'drive' ? 'pendrive' : r.location === 'both' ? 'los dos' : 'no lo encuentro ahora',
+      checked: true,
+      steps: r.steps.map((s) => ({ ...s })),
+      wt: r.steps_in_worktrees,
+    })),
+  )
+  let createdHere = false
+  let error = $state('')
+  let busy = $state(false)
+
+  const rel = (p: string, root: string) => {
+    const r = root.replace(/\/+$/, '')
+    return p.startsWith(r + '/') ? p.slice(r.length + 1).replace(/\/+$/, '') : null
+  }
+
+  async function pickDir() {
+    const p = await open({ directory: true, defaultPath: view.drive.root })
+    if (typeof p !== 'string') return
+    const r = rel(p, view.drive.root) ?? rel(p, view.mac_root)
+    if (r) {
+      dir = r
+      error = ''
+    } else error = `La carpeta tiene que estar dentro de ${view.drive.root} o de ${view.mac_root}.`
+  }
+
+  async function pickLogo() {
+    const p = await open({ filters: [{ name: 'Imagen', extensions: ['png', 'jpg', 'jpeg', 'svg'] }] })
+    if (typeof p === 'string') logo = p
+  }
+
+  async function scan() {
+    busy = true
+    try {
+      if (!id) {
+        id = await saveProject(null, name.trim(), dir.trim(), logo)
+        createdHere = true
+      }
+      const found = await scanProject(id)
+      const next: Item[] = items.map((i) => ({ ...i, where: 'no lo encuentro ahora' }))
+      for (const f of found) {
+        const where = f.on_mac && f.on_drive ? 'los dos' : f.on_mac ? 'Mac' : 'pendrive'
+        const cur = next.find((i) => i.path === f.path)
+        if (cur) cur.where = where
+        else next.push({ path: f.path, where, checked: true, steps: f.steps, wt: true })
+      }
+      items = next
+      error = ''
+    } catch (e) {
+      error = String(e)
+    } finally {
+      busy = false
+    }
+  }
+
+  async function save() {
+    busy = true
+    try {
+      const pid = await saveProject(id, name.trim(), dir.trim(), logo)
+      id = pid
+      createdHere = false
+      const repos = items.filter((i) => i.checked).map((i) => ({
+        path: i.path,
+        steps: i.steps.filter((s) => s.cmd.trim()).map((s) => ({ dir: s.dir.trim() || '.', cmd: s.cmd.trim() })),
+        steps_in_worktrees: i.wt,
+      }))
+      await setRepos(pid, repos)
+      store.dialog = null
+      refresh()
+    } catch (e) {
+      error = String(e)
+    } finally {
+      busy = false
+    }
+  }
+
+  async function cancel() {
+    // el proyecto creado solo para escanear no tiene repos: se puede quitar sin riesgo
+    if (createdHere && id) await removeProject(id).catch(() => {})
+    store.dialog = null
+    refresh()
+  }
+
+  async function remove() {
+    if (!id || !(await ask('Se quita de PENAPP. No se borra ningún archivo.', { kind: 'warning' }))) return
+    try {
+      await removeProject(id)
+      store.dialog = null
+      refresh()
+    } catch (e) {
+      error = String(e)
+    }
+  }
+</script>
+
+<Modal title={existing ? 'Editar proyecto' : 'Nuevo proyecto'} onclose={cancel}>
+  <label>Nombre <input type="text" bind:value={name} /></label>
+  <label>Carpeta (dentro del pendrive o de la Mac)
+    <span class="field"><input type="text" bind:value={dir} /><button onclick={pickDir}>Elegir…</button></span>
+  </label>
+  <div class="field">
+    <span class="muted grow">Logo: {logo ?? (existing?.logo ? 'el actual' : 'ninguno')}</span>
+    <button onclick={pickLogo}>Elegir logo…</button>
+  </div>
+  <div class="field">
+    <strong class="grow">Repos</strong>
+    <button disabled={busy || !name.trim() || !dir.trim()} onclick={scan}>Buscar repos</button>
+  </div>
+  {#each items as it (it.path)}
+    <div class="repo">
+      <label class="field">
+        <input type="checkbox" bind:checked={it.checked} />
+        <span class="grow">{it.path}</span>
+        <span class="muted">{it.where}</span>
+      </label>
+      {#if it.checked && id}
+        <StepsEditor bind:steps={it.steps} bind:wt={it.wt} suggest={() => suggestSteps(id!, it.path)} />
+      {/if}
+    </div>
+  {:else}
+    <p class="muted">Todavía no hay repos. Tocá "Buscar repos".</p>
+  {/each}
+  {#if error}<p class="err">{error}</p>{/if}
+  {#snippet footer()}
+    {#if existing}<button class="danger" onclick={remove}>Quitar proyecto</button><span class="grow"></span>{/if}
+    <button onclick={cancel}>Cancelar</button>
+    <button class="primary" disabled={busy || !name.trim() || !dir.trim()} onclick={save}>Guardar</button>
+  {/snippet}
+</Modal>
+
+<style>
+  label { display: flex; flex-direction: column; gap: 4px; }
+  .field { display: flex; gap: 8px; align-items: center; flex-direction: row; }
+  .field input[type='text'] { flex: 1; }
+  .grow { flex: 1; }
+  .repo { display: flex; flex-direction: column; gap: 8px; }
+</style>

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { convertFileSrc } from '@tauri-apps/api/core'
+  import { ask } from '@tauri-apps/plugin-dialog'
   import { enqueue, type ProjectView, type RepoView } from '../api'
   import { keyOf, refresh, store } from '../store.svelte'
 
@@ -26,6 +27,13 @@
   async function move() {
     const picked = eligible.filter((p) => marked.includes(p))
     const paths = picked.length ? picked : eligible
+    if (side === 'mac') {
+      for (const r of repos.filter((r) => paths.includes(r.path))) {
+        const s = r.setup
+        const msg = s.type === 'running' ? `Se va a cortar ${s.cmd}` : s.type === 'queued' ? 'Se va a cancelar la preparación' : ''
+        if (msg && !(await ask(`${r.path}: ${msg}`, { kind: 'warning' }))) return
+      }
+    }
     try {
       await enqueue(side === 'mac' ? { return: { use_mac: false } } : 'bring', project.id, paths)
       store.selection[skey] = []
@@ -53,6 +61,8 @@
       return { text: 'en los dos lados — elegir', action: () => (store.dialog = { kind: 'both', project: project.id, repo: r.path }) }
     if (r.location === 'missing') return { text: 'no encontrado' }
     const last = store.lastResult[key]
+    if (last?.type === 'conflicts')
+      return { text: 'conflictos — resolver', action: () => (store.dialog = { kind: 'conflicts', project: project.id, repo: r.path }) }
     if (last?.type === 'error') return { text: `falló: ${last.message}`, title: last.message }
     if (side === 'mac') {
       const s = r.setup
@@ -73,7 +83,7 @@
     {:else}
       <span class="logo" style:background="hsl({hue} 45% 45%)">{initials}</span>
     {/if}
-    <strong>{project.name}</strong>
+    <button class="link name" onclick={() => (store.dialog = { kind: 'project', id: project.id })}>{project.name}</button>
     <span class="muted">{repos.length} {repos.length === 1 ? 'repo' : 'repos'}</span>
   </div>
   {#each repos as r (r.path)}
@@ -109,7 +119,7 @@
 <style>
   article { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 16px; display: flex; flex-direction: column; gap: 8px; }
   .head, .row, .foot, label { display: flex; align-items: center; gap: 8px; }
-  .head strong { flex: 1; }
+  .name { flex: 1; text-align: left; color: var(--text); font-weight: 600; }
   .row, .foot { justify-content: space-between; }
   .row label { min-width: 0; }
   .row label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

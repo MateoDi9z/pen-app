@@ -6,6 +6,10 @@
   import Toasts from './lib/components/Toasts.svelte'
   import LogsPanel from './lib/components/LogsPanel.svelte'
   import ActivityBar from './lib/components/ActivityBar.svelte'
+  import ProjectDialog from './lib/components/ProjectDialog.svelte'
+  import SettingsDialog from './lib/components/SettingsDialog.svelte'
+  import ConflictDialog from './lib/components/ConflictDialog.svelte'
+  import BothDialog from './lib/components/BothDialog.svelte'
 
   onMount(() => {
     start()
@@ -34,6 +38,17 @@
   <LogsPanel />
   <ActivityBar />
   <Toasts />
+  {#if store.view}
+    {#if store.dialog?.kind === 'project'}
+      {#key store.dialog.id}<ProjectDialog />{/key}
+    {:else if store.dialog?.kind === 'settings'}
+      <SettingsDialog />
+    {:else if store.dialog?.kind === 'conflicts'}
+      <ConflictDialog project={store.dialog.project} repo={store.dialog.repo} />
+    {:else if store.dialog?.kind === 'both'}
+      <BothDialog project={store.dialog.project} repo={store.dialog.repo} />
+    {/if}
+  {/if}
 </div>
 
 <style>
