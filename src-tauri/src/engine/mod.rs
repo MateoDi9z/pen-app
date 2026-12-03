@@ -18,4 +18,4 @@ pub use paths::{RepoPaths, guard};
 pub use progress::{Cancel, Phase, Progress, ProgressFn};
 pub use snapshot::{Kind, Snapshot};
 pub use walk::{Excludes, WalkOutput, walk};
-pub use give_back::{Action, Conflict, ReturnPlan, plan_return};
+pub use give_back::{Action, ConflictPolicy, ReturnOutcome, give_back, Conflict, ReturnPlan, plan_return};
