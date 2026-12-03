@@ -1,3 +1,4 @@
+pub mod copy;
 pub mod error;
 pub mod fsutil;
 pub mod git;
@@ -8,6 +9,7 @@ pub mod walk;
 #[cfg(test)]
 pub mod testutil;
 
+pub use copy::{copy_all, full_fsync, remove_path, write_entry};
 pub use error::{EngineError, Result};
 pub use paths::{RepoPaths, guard};
 pub use progress::{Cancel, Phase, Progress, ProgressFn};
