@@ -143,6 +143,15 @@ fn any_on_mac(sh: &Shared, project: Option<&str>) -> Option<String> {
     })
 }
 
+/// ¿Hay un Bring/Return (no Clean) en la cola? Con `project`, solo de ese proyecto.
+fn transfer_in_queue(queue: &[JobInfo], project: Option<&str>) -> bool {
+    queue.iter().any(|j| !matches!(j.kind, JobKind::Clean) && project.is_none_or(|p| j.repo.project == p))
+}
+
+fn busy_err() -> String {
+    "Hay traslados en curso: esperá a que terminen.".into()
+}
+
 /// Guarda la config, reconcilia (sin purgar staging) y guarda el estado. Devuelve los avisos.
 fn commit(sh: &mut Shared) -> Result<Vec<String>, String> {
     let Shared { data_dir, config, state } = sh;
@@ -163,7 +172,10 @@ pub fn unique_id(cfg: &Config, name: &str) -> String {
     id
 }
 
-pub fn do_save_settings(sh: &mut Shared, mac_root: String, drive_name: String, drive_root: String, excludes: Excludes) -> Result<Vec<String>, String> {
+pub fn do_save_settings(sh: &mut Shared, queue: &[JobInfo], mac_root: String, drive_name: String, drive_root: String, excludes: Excludes) -> Result<Vec<String>, String> {
+    if transfer_in_queue(queue, None) {
+        return Err(busy_err());
+    }
     if any_on_mac(sh, None).is_some() {
         return Err("Hay repos en la Mac: devolvelos antes de cambiar los ajustes.".into());
     }
@@ -188,7 +200,7 @@ fn copy_logo(data_dir: &Path, id: &str, src: &str) -> Result<String, String> {
     Ok(file)
 }
 
-pub fn do_save_project(sh: &mut Shared, id: Option<String>, name: String, dir: String, logo_src: Option<String>) -> Result<String, String> {
+pub fn do_save_project(sh: &mut Shared, queue: &[JobInfo], id: Option<String>, name: String, dir: String, logo_src: Option<String>) -> Result<String, String> {
     let name = name.trim().to_string();
     if name.is_empty() {
         return Err("El proyecto necesita un nombre.".into());
@@ -200,6 +212,9 @@ pub fn do_save_project(sh: &mut Shared, id: Option<String>, name: String, dir: S
     let id = match id {
         Some(id) => {
             let p = sh.config.projects.iter().find(|p| p.id == id).ok_or_else(|| format!("No existe el proyecto {id}"))?;
+            if p.dir != dir && transfer_in_queue(queue, Some(&id)) {
+                return Err(busy_err());
+            }
             if p.dir != dir && any_on_mac(sh, Some(&id)).is_some() {
                 return Err("Hay repos de este proyecto en la Mac: devolvelos antes de cambiar su carpeta.".into());
             }
@@ -232,13 +247,19 @@ fn on_mac_among_removed(sh: &Shared, id: &str, keep: &[Repo]) -> Result<(), Stri
     Ok(())
 }
 
-pub fn do_remove_project(sh: &mut Shared, id: &str) -> Result<Vec<String>, String> {
+pub fn do_remove_project(sh: &mut Shared, queue: &[JobInfo], id: &str) -> Result<Vec<String>, String> {
+    if transfer_in_queue(queue, Some(id)) {
+        return Err(busy_err());
+    }
     on_mac_among_removed(sh, id, &[])?;
     sh.config.projects.retain(|p| p.id != id);
     commit(sh)
 }
 
-pub fn do_set_repos(sh: &mut Shared, id: &str, repos: Vec<Repo>) -> Result<Vec<String>, String> {
+pub fn do_set_repos(sh: &mut Shared, queue: &[JobInfo], id: &str, repos: Vec<Repo>) -> Result<Vec<String>, String> {
+    if transfer_in_queue(queue, Some(id)) {
+        return Err(busy_err());
+    }
     let mut seen = std::collections::HashSet::new();
     let repos: Vec<Repo> = repos.into_iter().filter(|r| seen.insert(r.path.clone())).collect();
     for r in &repos {
@@ -252,41 +273,52 @@ pub fn do_set_repos(sh: &mut Shared, id: &str, repos: Vec<Repo>) -> Result<Vec<S
 }
 
 /// Devuelve el repo a limpiar (si `keep_mac` dejó carpetas regenerables pendientes).
-/// Shortcut: el lock se retiene durante el `walk` del pendrive; subir a dos fases si molesta.
 pub fn do_resolve_both(m: &Mutex<Shared>, queue: &[JobInfo], project: &str, repo: &str, keep_mac: bool) -> Result<Option<RepoKey>, String> {
     let key = RepoKey { project: project.into(), repo: repo.into() };
-    let mut guard_sh = lock(m);
-    let sh = &mut *guard_sh;
-    let p = sh.config.repo_paths(project, repo).map_err(s)?;
-    if sh.state.repos.get(&repo_key(project, repo)).map(|r| r.location) != Some(Location::Both) {
-        return Err("Este repo no está en las dos copias.".into());
-    }
-    if queue.iter().any(|j| j.repo == key) {
-        return Err("Este repo tiene un trabajo en la cola: esperá a que termine.".into());
-    }
     let rk = repo_key(project, repo);
-    let mut to_clean = None;
+    let still_both = |sh: &Shared| sh.state.repos.get(&rk).map(|r| r.location) == Some(Location::Both);
+    // Fase 1: validar y copiar lo necesario; el I/O pesado va sin el lock.
+    let (p, ex) = {
+        let sh = lock(m);
+        let p = sh.config.repo_paths(project, repo).map_err(s)?;
+        if !still_both(&sh) {
+            return Err("Este repo no está en las dos copias.".into());
+        }
+        if queue.iter().any(|j| j.repo == key) {
+            return Err("Este repo tiene un trabajo en la cola: esperá a que termine.".into());
+        }
+        (p, sh.config.excludes.clone())
+    };
     if keep_mac {
         if !p.drive_root.is_dir() {
             return Err("Conectá el pendrive para resolver esto.".into());
         }
-        let out = walk(&p.drive, &sh.config.excludes, &Cancel::default()).map_err(s)?;
-        save_snapshot(&sh.data_dir, project, repo, &out.snapshot).map_err(s)?;
-        if !out.regen_dirs.is_empty() {
-            to_clean = Some(key);
+        let out = walk(&p.drive, &ex, &Cancel::default()).map_err(s)?;
+        let mut sh = lock(m);
+        if !still_both(&sh) {
+            return Err("El repo cambió mientras se resolvía: revisalo y reintentá.".into());
         }
+        save_snapshot(&sh.data_dir, project, repo, &out.snapshot).map_err(s)?;
+        let to_clean = (!out.regen_dirs.is_empty()).then_some(key);
         sh.state.repos.insert(rk, RepoState { location: Location::Mac, pending_clean: out.regen_dirs });
+        sh.state.save(&sh.data_dir).map_err(s)?;
+        Ok(to_clean)
     } else {
         if !p.drive.exists() {
             return Err("No encuentro la copia del pendrive: no voy a mandar la de la Mac a la Papelera.".into());
         }
         guard(&p.mac, &p.mac_root).map_err(s)?;
+        // La Papelera es un rename en el mismo volumen: se hace con el lock para no pisarse con un traslado.
+        let mut sh = lock(m);
+        if !still_both(&sh) {
+            return Err("El repo cambió mientras se resolvía: revisalo y reintentá.".into());
+        }
         trash::delete(&p.mac).map_err(|e| format!("No pude mandar {} a la Papelera: {e}", p.mac.display()))?;
         delete_snapshot(&sh.data_dir, project, repo).map_err(s)?;
         sh.state.repos.insert(rk, RepoState { location: Location::Drive, pending_clean: vec![] });
+        sh.state.save(&sh.data_dir).map_err(s)?;
+        Ok(None)
     }
-    sh.state.save(&sh.data_dir).map_err(s)?;
-    Ok(to_clean)
 }
 
 #[derive(Serialize)]
@@ -297,33 +329,49 @@ pub struct ScanItem {
     pub steps: Vec<Step>,
 }
 
-fn scan(sh: &Shared, id: &str) -> Result<Vec<ScanItem>, String> {
+struct ScanIn {
+    mac_dir: PathBuf,
+    drive_dir: PathBuf,
+    drive_ok: bool,
+    ex: Excludes,
+    configured: Vec<Repo>,
+}
+
+fn scan_inputs(sh: &Shared, id: &str) -> Result<ScanIn, String> {
     let c = &sh.config;
     let p = c.projects.iter().find(|p| p.id == id).ok_or_else(|| format!("No existe el proyecto {id}"))?;
     let d = c.drives.iter().find(|d| d.id == p.drive_id).ok_or_else(|| format!("No existe el disco {}", p.drive_id))?;
-    let mac_dir = c.mac_root.join(&p.dir);
-    let drive_dir = d.root.join(&p.dir);
-    let drive_ok = drive_status(&d.root) == DriveStatus::Connected;
+    Ok(ScanIn {
+        mac_dir: c.mac_root.join(&p.dir),
+        drive_dir: d.root.join(&p.dir),
+        drive_ok: drive_status(&d.root) == DriveStatus::Connected,
+        ex: c.excludes.clone(),
+        configured: p.repos.clone(),
+    })
+}
+
+/// Recorre las dos carpetas; se llama sin el lock.
+fn scan(i: ScanIn) -> Vec<ScanItem> {
     let mut found: BTreeMap<String, (bool, bool)> = BTreeMap::new();
-    for r in scan_repos(&mac_dir, &c.excludes) {
+    for r in scan_repos(&i.mac_dir, &i.ex) {
         found.entry(r).or_default().0 = true;
     }
-    if drive_ok {
-        for r in scan_repos(&drive_dir, &c.excludes) {
+    if i.drive_ok {
+        for r in scan_repos(&i.drive_dir, &i.ex) {
             found.entry(r).or_default().1 = true;
         }
     }
-    Ok(found
+    found
         .into_iter()
         .map(|(path, (on_mac, on_drive))| {
-            let steps = match p.repos.iter().find(|r| r.path == path) {
+            let steps = match i.configured.iter().find(|r| r.path == path) {
                 Some(r) => r.steps.clone(),
-                None if on_mac => suggest(&join_rel(&mac_dir, &path), &c.excludes),
-                None => suggest(&join_rel(&drive_dir, &path), &c.excludes),
+                None if on_mac => suggest(&join_rel(&i.mac_dir, &path), &i.ex),
+                None => suggest(&join_rel(&i.drive_dir, &path), &i.ex),
             };
             ScanItem { path, on_mac, on_drive, steps }
         })
-        .collect())
+        .collect()
 }
 
 fn paths_of(sh: &Shared, project: &str, repo: &str) -> Result<RepoPaths, String> {
@@ -399,7 +447,7 @@ pub async fn get_view(core: Cx<'_>) -> Result<View, String> {
 #[tauri::command]
 pub async fn save_settings(core: Cx<'_>, mac_root: String, drive_name: String, drive_root: String, excludes: Excludes) -> Result<(), String> {
     blocking(core, move |c| {
-        let w = do_save_settings(&mut lock(&c.shared), mac_root, drive_name, drive_root, excludes)?;
+        let w = do_save_settings(&mut lock(&c.shared), &c.worker.queue(), mac_root, drive_name, drive_root, excludes)?;
         notify_repos(c, w);
         c.sink.emit(Event::DriveChanged);
         Ok(())
@@ -410,7 +458,7 @@ pub async fn save_settings(core: Cx<'_>, mac_root: String, drive_name: String, d
 #[tauri::command]
 pub async fn save_project(core: Cx<'_>, id: Option<String>, name: String, dir: String, logo_src: Option<String>) -> Result<String, String> {
     blocking(core, move |c| {
-        let id = do_save_project(&mut lock(&c.shared), id, name, dir, logo_src)?;
+        let id = do_save_project(&mut lock(&c.shared), &c.worker.queue(), id, name, dir, logo_src)?;
         notify_repos(c, vec![]);
         Ok(id)
     })
@@ -420,7 +468,7 @@ pub async fn save_project(core: Cx<'_>, id: Option<String>, name: String, dir: S
 #[tauri::command]
 pub async fn remove_project(core: Cx<'_>, id: String) -> Result<(), String> {
     blocking(core, move |c| {
-        let w = do_remove_project(&mut lock(&c.shared), &id)?;
+        let w = do_remove_project(&mut lock(&c.shared), &c.worker.queue(), &id)?;
         notify_repos(c, w);
         Ok(())
     })
@@ -429,13 +477,17 @@ pub async fn remove_project(core: Cx<'_>, id: String) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn scan_project(core: Cx<'_>, id: String) -> Result<Vec<ScanItem>, String> {
-    blocking(core, move |c| scan(&lock(&c.shared), &id)).await
+    blocking(core, move |c| {
+        let i = scan_inputs(&lock(&c.shared), &id)?;
+        Ok(scan(i))
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn set_repos(core: Cx<'_>, id: String, repos: Vec<Repo>) -> Result<(), String> {
     blocking(core, move |c| {
-        let w = do_set_repos(&mut lock(&c.shared), &id, repos)?;
+        let w = do_set_repos(&mut lock(&c.shared), &c.worker.queue(), &id, repos)?;
         notify_repos(c, w);
         Ok(())
     })
@@ -445,10 +497,12 @@ pub async fn set_repos(core: Cx<'_>, id: String, repos: Vec<Repo>) -> Result<(),
 #[tauri::command]
 pub async fn suggest_steps(core: Cx<'_>, id: String, repo: String) -> Result<Vec<Step>, String> {
     blocking(core, move |c| {
-        let sh = lock(&c.shared);
-        let p = paths_of(&sh, &id, &repo)?;
+        let (p, ex) = {
+            let sh = lock(&c.shared);
+            (paths_of(&sh, &id, &repo)?, sh.config.excludes.clone())
+        };
         let dir = if p.mac.is_dir() { p.mac } else { p.drive };
-        Ok(suggest(&dir, &sh.config.excludes))
+        Ok(suggest(&dir, &ex))
     })
     .await
 }
@@ -572,41 +626,41 @@ mod tests {
     #[test] fn save_project_creates_and_rejects_bad_dir() {
         let f = fx(None);
         let mut sh = f.m.lock().unwrap();
-        let id = do_save_project(&mut sh, None, "P".into(), "Nuevo".into(), None).unwrap();
+        let id = do_save_project(&mut sh, &[], None, "P".into(), "Nuevo".into(), None).unwrap();
         assert_eq!(id, "p-2");
-        assert!(do_save_project(&mut sh, None, "Q".into(), ".".into(), None).is_err());
-        assert!(do_save_project(&mut sh, None, "Q".into(), "../x".into(), None).is_err());
+        assert!(do_save_project(&mut sh, &[], None, "Q".into(), ".".into(), None).is_err());
+        assert!(do_save_project(&mut sh, &[], None, "Q".into(), "../x".into(), None).is_err());
     }
     #[test] fn save_project_rejects_dir_change_with_repo_on_mac() {
         let f = fx(Some(Location::Mac));
         let mut sh = f.m.lock().unwrap();
-        assert!(do_save_project(&mut sh, Some("p".into()), "P2".into(), "Otro".into(), None).is_err());
-        do_save_project(&mut sh, Some("p".into()), "P2".into(), "P".into(), None).unwrap();
+        assert!(do_save_project(&mut sh, &[], Some("p".into()), "P2".into(), "Otro".into(), None).is_err());
+        do_save_project(&mut sh, &[], Some("p".into()), "P2".into(), "P".into(), None).unwrap();
         assert_eq!(sh.config.projects[0].name, "P2");
     }
     #[test] fn save_settings_rejected_with_repo_on_mac() {
         let f = fx(Some(Location::Mac));
         let mut sh = f.m.lock().unwrap();
-        let e = do_save_settings(&mut sh, "/a".into(), "N".into(), "/b".into(), Default::default()).unwrap_err();
+        let e = do_save_settings(&mut sh, &[], "/a".into(), "N".into(), "/b".into(), Default::default()).unwrap_err();
         assert_eq!(e, "Hay repos en la Mac: devolvelos antes de cambiar los ajustes.");
         assert_eq!(sh.config.mac_root, f.mac);
         sh.state.repos.clear();
-        assert!(do_save_settings(&mut sh, "relativa".into(), "N".into(), "/b".into(), Default::default()).is_err());
-        do_save_settings(&mut sh, "/a".into(), "N".into(), "/b".into(), Default::default()).unwrap();
+        assert!(do_save_settings(&mut sh, &[], "relativa".into(), "N".into(), "/b".into(), Default::default()).is_err());
+        do_save_settings(&mut sh, &[], "/a".into(), "N".into(), "/b".into(), Default::default()).unwrap();
         assert_eq!(sh.config.drives[0].root, PathBuf::from("/b"));
     }
     #[test] fn set_repos_rejects_removing_repo_on_mac() {
         let f = fx(Some(Location::Mac));
         fs::create_dir_all(f.mac.join("P/r")).unwrap(); // si no, reconcile lo marcaría Missing
         let mut sh = f.m.lock().unwrap();
-        let e = do_set_repos(&mut sh, "p", vec![]).unwrap_err();
+        let e = do_set_repos(&mut sh, &[], "p", vec![]).unwrap_err();
         assert_eq!(e, "Primero devolvé r: está en la Mac.");
         assert_eq!(sh.config.projects[0].repos.len(), 1);
         let r = |p: &str| Repo { path: p.into(), steps: vec![], steps_in_worktrees: false };
-        do_set_repos(&mut sh, "p", vec![r("r"), r("r"), r("s")]).unwrap();
+        do_set_repos(&mut sh, &[], "p", vec![r("r"), r("r"), r("s")]).unwrap();
         assert_eq!(sh.config.projects[0].repos.len(), 2);
-        assert!(do_set_repos(&mut sh, "p", vec![r("../x")]).is_err());
-        assert!(do_remove_project(&mut sh, "p").is_err());
+        assert!(do_set_repos(&mut sh, &[], "p", vec![r("../x")]).is_err());
+        assert!(do_remove_project(&mut sh, &[], "p").is_err());
     }
     #[test] fn resolve_both_keep_drive_requires_drive_copy() {
         let f = fx(Some(Location::Both));
@@ -629,5 +683,24 @@ mod tests {
         let sh = f.m.lock().unwrap();
         assert_eq!(sh.state.repos[&repo_key("p", "r")].location, Location::Mac);
         assert!(crate::state::load_snapshot(&sh.data_dir, "p", "r").unwrap().contains_key("a.txt"));
+    }
+    #[test] fn save_settings_rejected_with_transfer_in_queue() {
+        let f = fx(None);
+        let mut sh = f.m.lock().unwrap();
+        let job = |kind| JobInfo { id: 1, kind, repo: RepoKey { project: "p".into(), repo: "r".into() } };
+        let e = do_save_settings(&mut sh, &[job(JobKind::Return { use_mac: false })], "/a".into(), "N".into(), "/b".into(), Default::default()).unwrap_err();
+        assert_eq!(e, "Hay traslados en curso: esperá a que terminen.");
+        // Clean no bloquea
+        do_save_settings(&mut sh, &[job(JobKind::Clean)], "/a".into(), "N".into(), "/b".into(), Default::default()).unwrap();
+    }
+    #[test] fn set_repos_rejected_with_transfer_of_project_in_queue() {
+        let f = fx(None);
+        let mut sh = f.m.lock().unwrap();
+        let job = |project: &str| JobInfo { id: 1, kind: JobKind::Bring, repo: RepoKey { project: project.into(), repo: "r".into() } };
+        assert!(do_set_repos(&mut sh, &[job("p")], "p", vec![]).is_err());
+        assert!(do_remove_project(&mut sh, &[job("p")], "p").is_err());
+        assert!(do_save_project(&mut sh, &[job("p")], Some("p".into()), "P".into(), "Otro".into(), None).is_err());
+        // un traslado de otro proyecto no bloquea
+        do_set_repos(&mut sh, &[job("otro")], "p", vec![]).unwrap();
     }
 }
