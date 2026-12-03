@@ -1,10 +1,7 @@
 [package]
 name = "penapp"
 version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
-license = ""
-repository = ""
+description = "PENAPP: mueve tus proyectos entre el pendrive y la Mac"
 edition = "2024"
 rust-version = "1.87"
 

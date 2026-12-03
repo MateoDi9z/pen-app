@@ -9,7 +9,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 const MARK: &str = "__PENAPP__";
@@ -230,7 +230,8 @@ struct State {
 struct Inner {
     state: Mutex<State>,
     cv: Condvar,
-    path_env: String,
+    path_env: Option<String>,
+    resolved_path: OnceLock<String>,
     logs_dir: PathBuf,
     sink: Arc<dyn Sink>,
 }
@@ -294,6 +295,10 @@ impl Inner {
                 let status = SetupStatus::Running { step: i + 1, total, cmd: cmd.clone() };
                 self.set_status(&mut st, repo, status);
             }
+            let path_env = match &self.path_env {
+                Some(p) => p.as_str(),
+                None => self.resolved_path.get_or_init(resolve_shell_path),
+            };
             let mut buf: Vec<String> = Vec::new();
             let mut last = Instant::now();
             let flush = |buf: &mut Vec<String>| {
@@ -304,7 +309,7 @@ impl Inner {
             let r = run_step(
                 cwd,
                 cmd,
-                &self.path_env,
+                path_env,
                 &mut log,
                 &mut |line| {
                     buf.push(line.to_string());
@@ -326,8 +331,9 @@ impl Inner {
 pub struct SetupQueue(Arc<Inner>);
 
 impl SetupQueue {
-    pub fn start(path_env: String, logs_dir: PathBuf, sink: Arc<dyn Sink>) -> SetupQueue {
-        let inner = Arc::new(Inner { state: Mutex::default(), cv: Condvar::new(), path_env, logs_dir, sink });
+    /// `path_env = None`: se resuelve con el shell del usuario al primer job (en el hilo de preparación).
+    pub fn start(path_env: Option<String>, logs_dir: PathBuf, sink: Arc<dyn Sink>) -> SetupQueue {
+        let inner = Arc::new(Inner { state: Mutex::default(), cv: Condvar::new(), path_env, resolved_path: OnceLock::new(), logs_dir, sink });
         let worker = inner.clone();
         std::thread::spawn(move || worker.worker());
         SetupQueue(inner)
@@ -494,7 +500,7 @@ mod tests {
     fn queue_runs_in_order_and_stops_on_failure() {
         let t = tempfile::tempdir().unwrap();
         let sink = Arc::new(FakeSink::default());
-        let q = SetupQueue::start(path_env(), t.path().join("logs"), sink.clone());
+        let q = SetupQueue::start(Some(path_env()), t.path().join("logs"), sink.clone());
         let cwd: PathBuf = t.path().to_path_buf();
         q.enqueue(key(), vec![(cwd.clone(), "echo 1".into()), (cwd.clone(), "exit 1".into()), (cwd, "echo 3".into())]);
         let s = wait_for(&q, |s| matches!(s, SetupStatus::Failed { .. }), 10);
@@ -514,7 +520,7 @@ mod tests {
     fn queue_cancel_running_job() {
         let t = tempfile::tempdir().unwrap();
         let sink = Arc::new(FakeSink::default());
-        let q = SetupQueue::start(path_env(), t.path().join("logs"), sink.clone());
+        let q = SetupQueue::start(Some(path_env()), t.path().join("logs"), sink.clone());
         q.enqueue(key(), vec![(t.path().to_path_buf(), "sleep 30".into())]);
         wait_for(&q, |s| matches!(s, SetupStatus::Running { .. }), 5);
         q.cancel(&key());

@@ -83,7 +83,8 @@ pub fn decide(stored: Option<Location>, mac_exists: bool, drive_exists: Option<b
 }
 
 /// Repara el estado con lo que hay en disco. No guarda: lo hace quien llama.
-pub fn reconcile(cfg: &Config, st: &mut State, data_dir: &Path) -> Vec<String> {
+/// `purge_staging` solo en el arranque: un montaje durante un traer no debe borrar su staging.
+pub fn reconcile(cfg: &Config, st: &mut State, data_dir: &Path, purge_staging: bool) -> Vec<String> {
     let mut warns = Vec::new();
     let mut keep = std::collections::BTreeSet::new();
     for project in &cfg.projects {
@@ -124,7 +125,7 @@ pub fn reconcile(cfg: &Config, st: &mut State, data_dir: &Path) -> Vec<String> {
             }
         }
     }
-    if !cfg.drives.is_empty() && cfg.drives.iter().all(|d| d.root.is_dir()) {
+    if purge_staging && !cfg.drives.is_empty() && cfg.drives.iter().all(|d| d.root.is_dir()) {
         let staging = cfg.mac_root.join(".penapp");
         for sub in ["incoming", "trash"] {
             if let Err(e) = purge_dir_contents(&staging.join(sub), &cfg.mac_root) {
@@ -199,7 +200,7 @@ mod tests {
         fs::create_dir_all(f.drive.join("P/r")).unwrap();
         fs::create_dir_all(f.mac.join("P/r")).unwrap();
         let mut st = st_with(Location::Drive);
-        let w = reconcile(&f.cfg, &mut st, &f.data);
+        let w = reconcile(&f.cfg, &mut st, &f.data, true);
         assert!(w.is_empty(), "{w:?}");
         let r = &st.repos[&repo_key("p", "r")];
         assert_eq!(r.location, Location::Both);
@@ -210,7 +211,7 @@ mod tests {
         fs::create_dir_all(f.drive.join("P/r")).unwrap();
         save_snapshot(&f.data, "p", "r", &snap(1)).unwrap();
         let mut st = st_with(Location::Mac);
-        let w = reconcile(&f.cfg, &mut st, &f.data);
+        let w = reconcile(&f.cfg, &mut st, &f.data, true);
         assert_eq!(w, vec!["P / r: La copia de la Mac no está; el repo quedó en el pendrive.".to_string()]);
         assert_eq!(st.repos[&repo_key("p", "r")].location, Location::Drive);
         assert!(load_snapshot(&f.data, "p", "r").unwrap().is_empty());
@@ -220,10 +221,17 @@ mod tests {
         let mut st = st_with(Location::Mac);
         st.repos.insert(repo_key("gone", "x/y"), RepoState { location: Location::Mac, pending_clean: vec![] });
         save_snapshot(&f.data, "gone", "x/y", &snap(1)).unwrap();
-        let w = reconcile(&f.cfg, &mut st, &f.data);
+        let w = reconcile(&f.cfg, &mut st, &f.data, true);
         assert!(w.is_empty(), "{w:?}");
         assert!(!st.repos.contains_key(&repo_key("gone", "x/y")));
         assert!(load_snapshot(&f.data, "gone", "x/y").unwrap().is_empty());
+    }
+    #[test] fn reconcile_without_purge_keeps_staging() {
+        let f = fx();
+        let inc = f.mac.join(".penapp/incoming");
+        fs::create_dir_all(inc.join("x")).unwrap();
+        reconcile(&f.cfg, &mut State::default(), &f.data, false);
+        assert!(inc.join("x").exists());
     }
     #[test] fn reconcile_purges_staging_only_with_drive_connected() {
         let mut f = fx();
@@ -232,10 +240,10 @@ mod tests {
         let inc = f.mac.join(".penapp/incoming");
         fs::create_dir_all(inc.join("x")).unwrap();
         fs::create_dir_all(f.mac.join(".penapp/trash/y")).unwrap();
-        reconcile(&f.cfg, &mut State::default(), &f.data);
+        reconcile(&f.cfg, &mut State::default(), &f.data, true);
         assert!(inc.join("x").exists());
         f.cfg.drives[0].root = real_drive;
-        reconcile(&f.cfg, &mut State::default(), &f.data);
+        reconcile(&f.cfg, &mut State::default(), &f.data, true);
         assert!(inc.is_dir() && fs::read_dir(&inc).unwrap().count() == 0);
         let tr = f.mac.join(".penapp/trash");
         assert!(tr.is_dir() && fs::read_dir(&tr).unwrap().count() == 0);

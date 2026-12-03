@@ -402,7 +402,7 @@ mod tests {
         };
         let shared = Arc::new(Mutex::new(Shared { data_dir: data.clone(), config, state }));
         let sink = Arc::new(FakeSink::default());
-        let setup = Arc::new(crate::setup::SetupQueue::start(std::env::var("PATH").unwrap_or_default(), root.join("logs"), sink.clone()));
+        let setup = Arc::new(crate::setup::SetupQueue::start(Some(std::env::var("PATH").unwrap_or_default()), root.join("logs"), sink.clone()));
         let worker = Worker::start(shared.clone(), sink.clone(), setup);
         T { _tmp: tmp, shared, sink, worker, drive: drive.join("P"), mac: mac.join("P"), data }
     }
