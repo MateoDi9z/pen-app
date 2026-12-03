@@ -26,6 +26,19 @@ pub fn init_repo(dir: &Path) {
     git(dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
 }
 
+pub fn git_out(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Repo con un worktree real en `.worktrees/wt`.
+pub fn repo_with_worktree(repo: &Path) {
+    write(repo, ".gitignore", ".worktrees/\n");
+    init_repo(repo);
+    git(repo, &["worktree", "add", "-q", ".worktrees/wt", "-b", "wt"]);
+}
+
 pub struct Env {
     pub _tmp: TempDir,
     pub paths: RepoPaths,

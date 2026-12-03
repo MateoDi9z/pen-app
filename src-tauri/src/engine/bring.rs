@@ -1,5 +1,6 @@
 use super::copy::{copy_all, remove_path};
 use super::error::{EngineError, IoCtx, Result};
+use super::git::{linked_worktrees, outside_worktrees, repair_worktrees};
 use super::fsutil::{MARGIN, free_bytes, unique_name};
 use super::paths::RepoPaths;
 use super::progress::{Cancel, Phase, Progress, ProgressFn};
@@ -10,6 +11,7 @@ use std::{fs, path::Path};
 pub struct BringOutput {
     pub snapshot: Snapshot,
     pub regen_dirs: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 fn emit(progress: ProgressFn, phase: Phase, files: u64, bytes: u64) {
@@ -44,7 +46,26 @@ pub fn bring(p: &RepoPaths, ex: &Excludes, progress: ProgressFn, cancel: &Cancel
     res?;
     let files = snap.values().filter(|k| !matches!(k, super::snapshot::Kind::Dir)).count() as u64;
     emit(progress, Phase::Finishing, files, needed);
-    Ok(BringOutput { snapshot: snap, regen_dirs: scan.regen_dirs })
+    // El repo ya está en su lugar: un fallo acá es un aviso, no un error.
+    let mut warnings = Vec::new();
+    match linked_worktrees(&p.mac, &snap) {
+        Ok(wts) => {
+            if let Err(err) = repair_worktrees(&p.mac, &wts) {
+                warnings.push(format!(
+                    "No pude reparar los worktrees de {}: {err}. Corré `git worktree repair` en el repo antes de usarlos.",
+                    p.mac.display()
+                ));
+            }
+        }
+        Err(err) => warnings.push(format!("No pude leer los worktrees de {}: {err}.", p.mac.display())),
+    }
+    if let Ok(out) = outside_worktrees(&p.mac)
+        && !out.is_empty()
+    {
+        let list: Vec<String> = out.iter().map(|x| x.display().to_string()).collect();
+        warnings.push(format!("Estos worktrees están fuera del repo y no se movieron: {}", list.join(", ")));
+    }
+    Ok(BringOutput { snapshot: snap, regen_dirs: scan.regen_dirs, warnings })
 }
 
 fn stage_and_publish(
@@ -77,7 +98,7 @@ fn stage_and_publish(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::testutil::{env, init_repo, noop_progress, write};
+    use crate::engine::testutil::{env, git_out, init_repo, noop_progress, repo_with_worktree, write};
     use std::sync::Mutex;
 
     fn walk_of(p: &Path) -> Snapshot {
@@ -156,5 +177,18 @@ mod tests {
         assert!(s.is_some() && s < c && c < v && v < f, "{s:?} {c:?} {v:?} {f:?}");
         let last = seen.iter().rev().find(|p| p.phase == Phase::Copying).unwrap();
         assert_eq!(last.files_done, last.files_total);
+    }
+
+    #[test]
+    fn bring_repairs_worktrees() {
+        let e = env("p", "r");
+        repo_with_worktree(&e.paths.drive);
+        let out = bring(&e.paths, &Excludes::default(), &noop_progress(), &Cancel::default()).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        let common = git_out(
+            &e.paths.mac.join(".worktrees/wt"),
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        );
+        assert_eq!(fs::canonicalize(common).unwrap(), fs::canonicalize(e.paths.mac.join(".git")).unwrap());
     }
 }
