@@ -1,0 +1,147 @@
+use crate::engine::{EngineError, Excludes, RepoPaths, Result, fsutil};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Drive {
+    pub id: String,
+    pub name: String,
+    pub root: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Step {
+    pub dir: String,
+    pub cmd: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Repo {
+    pub path: String,
+    pub steps: Vec<Step>,
+    pub steps_in_worktrees: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub logo: Option<String>,
+    pub drive_id: String,
+    pub dir: String,
+    pub repos: Vec<Repo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub mac_root: PathBuf,
+    pub drives: Vec<Drive>,
+    pub excludes: Excludes,
+    pub projects: Vec<Project>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        Config {
+            mac_root: home.join("Projects"),
+            drives: vec![Drive {
+                id: "main".into(),
+                name: "MateSanDisk".into(),
+                root: "/Volumes/MateSanDisk/pen-proyects".into(),
+            }],
+            excludes: Excludes::default(),
+            projects: vec![],
+        }
+    }
+}
+
+impl Config {
+    /// Sin archivo: la config por defecto. JSON corrupto: error (no se pisa lo del usuario).
+    pub fn load(data_dir: &Path) -> Result<Config> {
+        Ok(fsutil::read_json(&data_dir.join("config.json"))?.unwrap_or_default())
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<()> {
+        fsutil::write_json_atomic(&data_dir.join("config.json"), self)
+    }
+
+    pub fn repo_paths(&self, project_id: &str, repo_path: &str) -> Result<RepoPaths> {
+        let p = self
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .ok_or_else(|| EngineError::Invalid(format!("No existe el proyecto {project_id}")))?;
+        let d = self
+            .drives
+            .iter()
+            .find(|d| d.id == p.drive_id)
+            .ok_or_else(|| EngineError::Invalid(format!("No existe el disco {}", p.drive_id)))?;
+        RepoPaths::new(&self.mac_root, &d.root, &p.dir, repo_path)
+    }
+}
+
+/// Solo normaliza; la unicidad (`-2`, `-3`) la resuelve quien guarda el proyecto.
+pub fn slug(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.to_lowercase().chars() {
+        let c = match c {
+            'á' | 'à' | 'ä' => 'a',
+            'é' | 'è' | 'ë' => 'e',
+            'í' | 'ì' | 'ï' => 'i',
+            'ó' | 'ò' | 'ö' => 'o',
+            'ú' | 'ù' | 'ü' => 'u',
+            'ñ' => 'n',
+            c if c.is_ascii_lowercase() || c.is_ascii_digit() => c,
+            _ => '-',
+        };
+        if c != '-' || !out.is_empty() && !out.ends_with('-') {
+            out.push(c);
+        }
+    }
+    let out = out.trim_end_matches('-');
+    if out.is_empty() { "proyecto".into() } else { out.into() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test] fn config_defaults_and_roundtrip() {
+        let t = tempfile::tempdir().unwrap();
+        let c = Config::default();
+        assert!(c.mac_root.ends_with("Projects"));
+        assert_eq!(c.drives[0].root, Path::new("/Volumes/MateSanDisk/pen-proyects"));
+        c.save(t.path()).unwrap();
+        assert_eq!(Config::load(t.path()).unwrap(), c);
+    }
+    #[test] fn config_load_rejects_corrupt_json() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("config.json"), "{ no es json").unwrap();
+        assert!(Config::load(t.path()).is_err());
+        // el archivo del usuario no se tocó
+        assert_eq!(std::fs::read_to_string(t.path().join("config.json")).unwrap(), "{ no es json");
+    }
+    #[test] fn config_missing_fields_load_with_defaults() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("config.json"), r#"{"mac_root":"/m"}"#).unwrap();
+        let c = Config::load(t.path()).unwrap();
+        assert_eq!(c.mac_root, Path::new("/m"));
+        assert_eq!(c.drives.len(), 1);
+    }
+    #[test] fn slug_normalizes() {
+        assert_eq!(slug("Lemipay App!"), "lemipay-app");
+        assert_eq!(slug("Ñandú  Café"), "nandu-cafe");
+        assert_eq!(slug("!!!"), "proyecto");
+    }
+    #[test] fn repo_paths_unknown_project_is_invalid() {
+        let c = Config::default();
+        assert!(matches!(c.repo_paths("nada", "x"), Err(EngineError::Invalid(_))));
+        let mut c = Config::default();
+        c.projects.push(Project { id: "p".into(), name: "P".into(), logo: None, drive_id: "zzz".into(), dir: "P".into(), repos: vec![] });
+        let e = c.repo_paths("p", "x").unwrap_err();
+        assert_eq!(e.to_string(), "No existe el disco zzz");
+    }
+}

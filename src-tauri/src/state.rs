@@ -1,0 +1,244 @@
+use crate::config::Config;
+use crate::engine::{
+    EngineError, Result, Snapshot, fsutil, paths::{check_rel, join_rel}, purge_dir_contents,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, io, path::{Path, PathBuf}};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Location {
+    Drive,
+    Mac,
+    Both,
+    Missing,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RepoState {
+    pub location: Location,
+    pub pending_clean: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    pub repos: BTreeMap<String, RepoState>,
+}
+
+pub fn repo_key(project_id: &str, repo_path: &str) -> String {
+    format!("{project_id}/{repo_path}")
+}
+
+impl State {
+    pub fn load(data_dir: &Path) -> Result<State> {
+        Ok(fsutil::read_json(&data_dir.join("state.json"))?.unwrap_or_default())
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<()> {
+        fsutil::write_json_atomic(&data_dir.join("state.json"), self)
+    }
+}
+
+fn snapshot_file(data_dir: &Path, project_id: &str, repo_path: &str) -> Result<PathBuf> {
+    check_rel(project_id)?;
+    check_rel(repo_path)?;
+    if project_id.contains('/') {
+        return Err(EngineError::Invalid(format!("id de proyecto inválido: {project_id}")));
+    }
+    let base = data_dir.join("snapshots").join(project_id);
+    Ok(join_rel(&base, repo_path).join("snapshot.json"))
+}
+
+/// Vacía si no existe.
+pub fn load_snapshot(data_dir: &Path, project_id: &str, repo_path: &str) -> Result<Snapshot> {
+    Ok(fsutil::read_json(&snapshot_file(data_dir, project_id, repo_path)?)?.unwrap_or_default())
+}
+
+pub fn save_snapshot(data_dir: &Path, project_id: &str, repo_path: &str, snap: &Snapshot) -> Result<()> {
+    fsutil::write_json_atomic(&snapshot_file(data_dir, project_id, repo_path)?, snap)
+}
+
+pub fn delete_snapshot(data_dir: &Path, project_id: &str, repo_path: &str) -> Result<()> {
+    let f = snapshot_file(data_dir, project_id, repo_path)?;
+    match std::fs::remove_file(&f) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(EngineError::Io { path: f, source }),
+    }
+}
+
+/// `drive_exists = None` significa pendrive desconectado.
+pub fn decide(stored: Option<Location>, mac_exists: bool, drive_exists: Option<bool>) -> (Location, Option<&'static str>) {
+    use Location::*;
+    let d = drive_exists.unwrap_or(matches!(stored, Some(Drive | Both)));
+    match (stored, mac_exists, d) {
+        (Some(Mac), true, _) => (Mac, None),
+        (Some(Mac), false, true) => (Drive, Some("La copia de la Mac no está; el repo quedó en el pendrive.")),
+        (_, true, true) => (Both, None),
+        (_, true, false) => (Mac, None),
+        (_, false, true) => (Drive, None),
+        (_, false, false) => (Missing, None),
+    }
+}
+
+/// Repara el estado con lo que hay en disco. No guarda: lo hace quien llama.
+pub fn reconcile(cfg: &Config, st: &mut State, data_dir: &Path) -> Vec<String> {
+    let mut warns = Vec::new();
+    let mut keep = std::collections::BTreeSet::new();
+    for project in &cfg.projects {
+        let drive_connected = cfg.drives.iter().find(|d| d.id == project.drive_id).is_some_and(|d| d.root.is_dir());
+        for repo in &project.repos {
+            let key = repo_key(&project.id, &repo.path);
+            keep.insert(key.clone());
+            let p = match cfg.repo_paths(&project.id, &repo.path) {
+                Ok(p) => p,
+                Err(e) => {
+                    warns.push(e.to_string());
+                    continue;
+                }
+            };
+            let stored = st.repos.get(&key);
+            let stored_loc = stored.map(|r| r.location);
+            let drive_exists = drive_connected.then(|| p.drive.exists());
+            let (loc, aviso) = decide(stored_loc, p.mac.exists(), drive_exists);
+            if let Some(a) = aviso {
+                warns.push(format!("{} / {}: {a}", project.name, repo.path));
+            }
+            if loc == Location::Drive && stored_loc != Some(Location::Drive) {
+                if let Err(e) = delete_snapshot(data_dir, &project.id, &repo.path) {
+                    warns.push(e.to_string());
+                }
+            }
+            let pending_clean = stored.map(|r| r.pending_clean.clone()).unwrap_or_default();
+            st.repos.insert(key, RepoState { location: loc, pending_clean });
+        }
+    }
+    let gone: Vec<String> = st.repos.keys().filter(|k| !keep.contains(*k)).cloned().collect();
+    for key in gone {
+        st.repos.remove(&key);
+        // la clave es "<project_id>/<repo_path>"; el id nunca lleva "/"
+        if let Some((pid, rp)) = key.split_once('/') {
+            if let Err(e) = delete_snapshot(data_dir, pid, rp) {
+                warns.push(e.to_string());
+            }
+        }
+    }
+    if !cfg.drives.is_empty() && cfg.drives.iter().all(|d| d.root.is_dir()) {
+        let staging = cfg.mac_root.join(".penapp");
+        for sub in ["incoming", "trash"] {
+            if let Err(e) = purge_dir_contents(&staging.join(sub), &cfg.mac_root) {
+                warns.push(e.to_string());
+            }
+        }
+    }
+    warns
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, Drive, Project, Repo};
+    use crate::engine::{Kind, Snapshot};
+    use std::{fs, path::Path};
+
+    #[test] fn decide_table() {
+        use Location::*;
+        let cases = [
+            (None, false, Some(true), Drive), (None, true, Some(false), Mac), (None, true, Some(true), Both),
+            (Some(Drive), true, Some(true), Both), (Some(Drive), true, None, Both),
+            (Some(Mac), false, Some(true), Drive), (Some(Mac), false, None, Missing), (Some(Mac), true, None, Mac),
+            (Some(Drive), false, Some(false), Missing), (Some(Drive), false, None, Drive),
+            (None, false, Some(false), Missing), (Some(Missing), true, Some(false), Mac),
+        ];
+        for (stored, mac, drive, want) in cases { assert_eq!(decide(stored, mac, drive).0, want, "{stored:?} {mac} {drive:?}"); }
+        assert!(decide(Some(Mac), false, Some(true)).1.is_some());
+    }
+
+    fn snap(n: u64) -> Snapshot {
+        Snapshot::from([("a".to_string(), Kind::File { size: n, mtime_s: 1, mtime_ns: 0, mode: 0o644 })])
+    }
+    #[test] fn snapshot_store_roundtrip_with_nested_repo_path() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        assert!(load_snapshot(d, "p", "web/frontend").unwrap().is_empty());
+        save_snapshot(d, "p", "web/frontend", &snap(1)).unwrap();
+        save_snapshot(d, "p", ".", &snap(2)).unwrap();
+        assert_eq!(load_snapshot(d, "p", "web/frontend").unwrap(), snap(1));
+        assert_eq!(load_snapshot(d, "p", ".").unwrap(), snap(2));
+        delete_snapshot(d, "p", ".").unwrap();
+        delete_snapshot(d, "p", ".").unwrap(); // ya no existe: Ok
+        assert!(load_snapshot(d, "p", ".").unwrap().is_empty());
+        assert_eq!(load_snapshot(d, "p", "web/frontend").unwrap(), snap(1));
+        assert!(load_snapshot(d, "a/b", "x").is_err());
+        assert!(load_snapshot(d, "p", "../x").is_err());
+    }
+
+    struct Fx { _t: tempfile::TempDir, mac: std::path::PathBuf, drive: std::path::PathBuf, data: std::path::PathBuf, cfg: Config }
+    fn fx() -> Fx {
+        let t = tempfile::tempdir().unwrap();
+        let (mac, drive, data) = (t.path().join("mac"), t.path().join("drive"), t.path().join("data"));
+        fs::create_dir_all(&mac).unwrap(); fs::create_dir_all(&drive).unwrap(); fs::create_dir_all(&data).unwrap();
+        let cfg = Config {
+            mac_root: mac.clone(),
+            drives: vec![Drive { id: "main".into(), name: "D".into(), root: drive.clone() }],
+            excludes: Default::default(),
+            projects: vec![Project { id: "p".into(), name: "P".into(), logo: None, drive_id: "main".into(), dir: "P".into(),
+                repos: vec![Repo { path: "r".into(), steps: vec![], steps_in_worktrees: false }] }],
+        };
+        Fx { _t: t, mac, drive, data, cfg }
+    }
+    fn st_with(loc: Location) -> State {
+        let mut s = State::default();
+        s.repos.insert(repo_key("p", "r"), RepoState { location: loc, pending_clean: vec!["x".into()] });
+        s
+    }
+
+    #[test] fn reconcile_marks_drive_repo_with_mac_copy_as_both() {
+        let f = fx();
+        fs::create_dir_all(f.drive.join("P/r")).unwrap();
+        fs::create_dir_all(f.mac.join("P/r")).unwrap();
+        let mut st = st_with(Location::Drive);
+        let w = reconcile(&f.cfg, &mut st, &f.data);
+        assert!(w.is_empty(), "{w:?}");
+        let r = &st.repos[&repo_key("p", "r")];
+        assert_eq!(r.location, Location::Both);
+        assert_eq!(r.pending_clean, vec!["x".to_string()]);
+    }
+    #[test] fn reconcile_mac_to_drive_warns_and_deletes_snapshot() {
+        let f = fx();
+        fs::create_dir_all(f.drive.join("P/r")).unwrap();
+        save_snapshot(&f.data, "p", "r", &snap(1)).unwrap();
+        let mut st = st_with(Location::Mac);
+        let w = reconcile(&f.cfg, &mut st, &f.data);
+        assert_eq!(w, vec!["P / r: La copia de la Mac no está; el repo quedó en el pendrive.".to_string()]);
+        assert_eq!(st.repos[&repo_key("p", "r")].location, Location::Drive);
+        assert!(load_snapshot(&f.data, "p", "r").unwrap().is_empty());
+    }
+    #[test] fn reconcile_drops_removed_repos_and_their_snapshots() {
+        let f = fx();
+        let mut st = st_with(Location::Mac);
+        st.repos.insert(repo_key("gone", "x/y"), RepoState { location: Location::Mac, pending_clean: vec![] });
+        save_snapshot(&f.data, "gone", "x/y", &snap(1)).unwrap();
+        let w = reconcile(&f.cfg, &mut st, &f.data);
+        assert!(w.is_empty(), "{w:?}");
+        assert!(!st.repos.contains_key(&repo_key("gone", "x/y")));
+        assert!(load_snapshot(&f.data, "gone", "x/y").unwrap().is_empty());
+    }
+    #[test] fn reconcile_purges_staging_only_with_drive_connected() {
+        let mut f = fx();
+        let real_drive = f.drive.clone();
+        f.cfg.drives[0].root = f.drive.with_file_name("no-drive");
+        let inc = f.mac.join(".penapp/incoming");
+        fs::create_dir_all(inc.join("x")).unwrap();
+        fs::create_dir_all(f.mac.join(".penapp/trash/y")).unwrap();
+        reconcile(&f.cfg, &mut State::default(), &f.data);
+        assert!(inc.join("x").exists());
+        f.cfg.drives[0].root = real_drive;
+        reconcile(&f.cfg, &mut State::default(), &f.data);
+        assert!(inc.is_dir() && fs::read_dir(&inc).unwrap().count() == 0);
+        let tr = f.mac.join(".penapp/trash");
+        assert!(tr.is_dir() && fs::read_dir(&tr).unwrap().count() == 0);
+        let _: &Path = &tr;
+    }
+}

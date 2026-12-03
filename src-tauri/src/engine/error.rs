@@ -17,6 +17,8 @@ pub enum EngineError {
     VerifyFailed(Vec<String>),
     #[error("Cancelado")]
     Cancelled,
+    #[error("{0}")]
+    Invalid(String),
     #[error("git falló: {0}")]
     Git(String),
 }
@@ -30,5 +32,13 @@ pub trait IoCtx<T> {
 impl<T> IoCtx<T> for io::Result<T> {
     fn at(self, path: &Path) -> Result<T> {
         self.map_err(|source| EngineError::Io { path: path.to_path_buf(), source })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn invalid_displays_its_message() {
+        assert_eq!(EngineError::Invalid("No existe el proyecto x".into()).to_string(), "No existe el proyecto x");
     }
 }
