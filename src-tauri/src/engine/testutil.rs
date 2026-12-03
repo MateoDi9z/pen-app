@@ -1,0 +1,47 @@
+use super::paths::RepoPaths;
+use super::progress::Progress;
+use std::{fs, path::Path, process::Command};
+use tempfile::TempDir;
+
+pub fn write(root: &Path, rel: &str, content: &str) {
+    let p = root.join(rel);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, content).unwrap();
+}
+
+pub fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(["-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+pub fn init_repo(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q"]);
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
+}
+
+pub struct Env {
+    pub _tmp: TempDir,
+    pub paths: RepoPaths,
+}
+
+pub fn env(project: &str, repo: &str) -> Env {
+    let tmp = tempfile::tempdir().unwrap();
+    // /var -> /private/var en macOS: canonicalizar para que las comparaciones sean consistentes.
+    let root = tmp.path().canonicalize().unwrap();
+    let (mac, drive) = (root.join("mac"), root.join("drive"));
+    fs::create_dir_all(&mac).unwrap();
+    fs::create_dir_all(&drive).unwrap();
+    let paths = RepoPaths::new(&mac, &drive, project, repo).unwrap();
+    Env { _tmp: tmp, paths }
+}
+
+pub fn noop_progress() -> impl Fn(&Progress) + Sync {
+    |_| {}
+}
