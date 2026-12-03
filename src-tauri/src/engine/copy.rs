@@ -1,5 +1,4 @@
 use super::error::{EngineError, IoCtx, Result};
-use super::paths::guard;
 use super::progress::{Cancel, Phase, Progress, ProgressFn};
 use super::snapshot::{Kind, Snapshot, kind_of};
 use rayon::prelude::*;
@@ -152,13 +151,7 @@ pub fn copy_all(
 }
 
 pub fn remove_path(path: &Path, root: &Path) -> Result<()> {
-    guard(path, root)?;
-    let md = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).at(path),
-    };
-    if md.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) }.at(path)
+    super::clean::remove_tree(path, root, &Cancel::default())
 }
 
 pub fn full_fsync(path: &Path) -> Result<()> {
