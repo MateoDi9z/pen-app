@@ -54,12 +54,14 @@ Diseño aprobado (`docs/DESIGN.md`), código sin empezar.
 9. **Liviana**: no sumar dependencias (crates o npm) sin una razón concreta.
 10. Textos de la UI, errores y docs en **español**.
 
-## Comandos (previstos; se confirman al crear el proyecto)
+## Comandos
 
 ```sh
-bun install              # dependencias del frontend
-bun tauri dev            # app en desarrollo
-cargo test --manifest-path src-tauri/Cargo.toml   # tests del motor
+bun install   # dependencias del frontend
+just dev      # app en desarrollo (bun tauri dev)
+just test     # tests del motor (cargo test)
+just check    # clippy -D warnings + svelte-check
+just build    # app empaquetada (bun tauri build)
 ```
 
 ## Git
