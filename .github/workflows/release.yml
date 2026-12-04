@@ -1,8 +1,8 @@
 name: Release
 
 # Desde GitHub: Actions → Release → Run workflow → versión (ej. 0.2.0).
-# Crea el tag v<versión> sobre el commit elegido, compila la app y publica el release con las
-# notas que genera GitHub y el comando para instalar.
+# Crea el tag v<versión> sobre el commit elegido, compila la app y publica el release con el comando
+# para instalar, los commits desde el tag anterior y las notas que genera GitHub (PRs y contribuidores).
 on:
   workflow_dispatch:
     inputs:
@@ -21,6 +21,8 @@ jobs:
       TAG: v${{ inputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # historia y tags completos para armar la lista de cambios
       - name: Validar la versión
         run: |
           echo "${{ inputs.version }}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "Versión inválida: usá X.Y.Z"; exit 1; }
@@ -50,6 +52,15 @@ jobs:
           Mac con Apple Silicon. Deja `PENAPP.app` en `/Applications`.
 
           NOTES
+          # Changelog: todos los commits desde el tag anterior (incluye lo que no pasó por un PR).
+          PREV=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          {
+            echo '## Cambios'
+            echo
+            git log --no-merges --reverse --format='* %s (%H)' "${PREV:+$PREV..}HEAD"
+            echo
+          } >> notes.md
+          # --generate-notes suma abajo lo de GitHub: PRs mergeados con autor y link, nuevos contribuidores y Full Changelog.
           gh release create "$TAG" --target "${{ github.sha }}" \
             --title "PENAPP $TAG" \
             --generate-notes --notes-file notes.md \
