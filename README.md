@@ -59,6 +59,31 @@ Estas reglas no se negocian (están en [`AGENTS.md`](AGENTS.md) y cubiertas por 
 5. **Cero consumo en reposo**: detecta el pendrive con FSEvents, sin polling.
 6. **Ir y volver no deja nada**: ni cachés ni logs de la app (medido con 6 idas y vueltas).
 
+## Soporte
+
+| Plataforma | Estado |
+|---|:---:|
+| macOS · Apple Silicon (M1 en adelante) | ✅ |
+| macOS · Intel | ❌ |
+| Windows | ❌ |
+| Linux | ❌ |
+
+Por ahora PENAPP es solo para Mac con Apple Silicon. Si querés traerla a otra plataforma, ¡abrí
+un issue!
+
+## Roadmap
+
+- [x] Traer y devolver repos con verificación y sin perder datos
+- [x] Preparar solo (instalar dependencias con el lockfile congelado)
+- [x] Worktrees de git, conflictos a 3 vías, expulsar el pendrive
+- [ ] 🔐 **Secrets y variables de entorno**: manejar los `.env` y secretos de cada proyecto de
+  forma segura en vez de copiarlos como un archivo más
+- [ ] 🗜️ **Compresión** de los proyectos que quedan mucho tiempo en el pendrive, para que ocupen
+  menos
+- [ ] 🔒 **Encriptación** de esos proyectos guardados, para que un pendrive perdido no exponga tu
+  código
+- [ ] Más plataformas (Intel, Linux, Windows)
+
 ## Stack
 
 | | |
