@@ -35,9 +35,12 @@
       <Column side="drive" />
     </main>
   {/if}
-  <LogsPanel />
-  <ActivityBar />
-  <Toasts />
+  <!-- los avisos se apoyan arriba de la barra de abajo, mida lo que mida -->
+  <div class="bottom">
+    <Toasts />
+    <LogsPanel />
+    <ActivityBar />
+  </div>
   {#if store.view}
     {#if store.dialog?.kind === 'project'}
       {#key store.dialog.id}<ProjectDialog />{/key}
@@ -56,4 +59,5 @@
   main { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; }
   .center { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; }
   .muted { color: var(--muted); }
+  .bottom { position: relative; }
 </style>
