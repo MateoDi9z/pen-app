@@ -116,8 +116,9 @@ compilar esta app, no a los proyectos del usuario.
 - Un "repo" es normalmente una carpeta con `.git`, pero se permite agregar cualquier carpeta.
 - Los archivos sueltos en la carpeta del proyecto que no pertenecen a ningún repo no viajan.
 - **Sin superposiciones:** dos proyectos no pueden usar la misma carpeta ni una dentro de la otra, y
-  dentro de un proyecto dos repos tampoco (se moverían dos veces). `.penapp` no puede ser la carpeta
-  de un proyecto. Las raíces `mac_root` y `drive.root` no pueden ser la misma ni estar una dentro de
+  dentro de un proyecto dos repos tampoco (se moverían dos veces). La comparación no distingue
+  mayúsculas (APFS y exFAT tampoco: `r3al` es la misma carpeta que `R3AL`). `.penapp` no puede ser
+  la carpeta de un proyecto. Las raíces `mac_root` y `drive.root` no pueden ser la misma ni estar una dentro de
   la otra.
 
 **Agregar proyecto:** nombre, logo (imagen que se copia a los datos de la app; si no hay, iniciales
@@ -182,7 +183,9 @@ archivo → tamaño + mtime + permisos; symlink → destino; carpeta → existe.
 
 1. **Chequeos:** pendrive conectado; si hay una preparación corriendo para ese repo, se cancela
    (previa confirmación).
-2. Recorrer `M` y `D`.
+2. Recorrer `M` y `D`. Si git falló en una carpeta de la lista (§11) que **viajó al traer** (está
+   en la foto: git versionaba algo adentro), se aborta sin tocar nada: sin git no se sabe qué
+   comparar ahí. Lo mismo en la verificación (paso 7), antes de liberar la Mac.
 3. **Clasificar** cada ruta de `S ∪ M ∪ D`:
    - `M[p] == D[p]` → nada que hacer.
    - `D[p] == S[p]` → cambio hecho en la Mac → aplicar `M[p]` sobre el pendrive (crear, actualizar
@@ -213,7 +216,8 @@ archivo → tamaño + mtime + permisos; symlink → destino; carpeta → existe.
    - Si algo cambió: la copia vuelve a `M` y el devolver falla (reintentar lleva el cambio). Si
      algo recreó `M` mientras tanto, eso se aparta a `mac_root/.penapp/rescate/<uuid>` (nunca se
      borra solo) y vuelve la copia completa: devolver después una copia parcial borraría del
-     pendrive todo lo que le falta.
+     pendrive todo lo que le falta. Si la copia no puede volver a `M`, va a `rescate/` (nunca se
+     queda en la papelera, que se vacía sola).
    - Si coincide: marcar `EnPendrive`, borrar la foto y borrar `trash/<uuid>` en segundo plano (la
      papelera solo se vacía después de un devolver exitoso o al arrancar).
 9. **Worktrees:** reescribir los enlaces en `D` (§13).
@@ -251,8 +255,8 @@ archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de
 - Si `git ls-files` falla para el repo o worktree que contiene una carpeta de la lista (ej. un
   worktree con el enlace roto), la carpeta se excluye igual pero **no se borra** del pendrive y
   traer avisa cuáles quedaron sin copiar.
-- **La lista se valida:** solo nombres sueltos (sin `/`, ni `.` ni `..`); `.git` y `.penapp` no se
-  pueden excluir. En Ajustes, las etiquetas dicen qué pasa ("al traer se borran del pendrive",
+- **La lista se valida:** solo nombres sueltos (sin `/`, ni `.` ni `..`); `.git` no se puede
+  excluir en ninguna de las dos listas y `.penapp` no se puede excluir como carpeta. En Ajustes, las etiquetas dicen qué pasa ("al traer se borran del pendrive",
   "se pierden al devolver") y un nombre fuera de la lista de fábrica pide confirmación.
 
 ## 12. Preparar (instalar / compilar)
@@ -322,7 +326,8 @@ archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de
 - Al traer se hace **antes** de dar el repo por listo (hasta ese momento el `.git` del worktree
   copiado apunta al repo del pendrive y git operaría sobre el otro lado); al devolver, después de
   confirmar y liberar la Mac. Si falla, la movida no se deshace (ya está verificada): queda un aviso
-  para correr `git worktree repair` a mano.
+  que nombra esos worktrees y sugiere devolver y volver a traer (al revés si quedó en el pendrive).
+  Nunca se sugiere `git worktree repair`: en una copia re-enlaza también los worktrees de afuera.
 - No se cambia la config de git del usuario (nada de `worktree.useRelativePaths`).
 - Worktrees que viven fuera del repo no se gestionan (se avisa si `git worktree list` los muestra).
 
