@@ -429,7 +429,15 @@ En `~/Library/Application Support/<identifier>/`:
 - `config.json`: ajustes, discos, proyectos, repos y overrides de preparación.
 - `state.json`: estado de cada repo.
 - `snapshots/<proyecto>/<repo>/snapshot.json`: fotos (el repo puede ser una ruta anidada o `.`).
-- `logos/`, `logs/`.
+- `logos/`, `logs/<proyecto>/<repo>/setup.log`.
+
+**Ir y volver no deja nada.** La foto y el log de un repo existen solo mientras está en la Mac: se
+borran juntos cuando deja de estarlo (devolver, "quedarme con la del pendrive", o si su copia
+desaparece), y al arrancar se borran los logs de proyectos que ya no están. La papelera propia se
+vacía en cada devolver. El WebView corre en modo `incognito` (sin caché ni datos de WebKit en
+disco). Lo único que crece es el caché global del gestor de paquetes al preparar, y solo cuando
+cambia el lockfile (medido: 6 idas y vueltas de un repo con `npm ci` dejaron `~/.npm/_cacache`
+idéntico).
 
 Toda escritura es atómica (archivo temporal + rename). Los ajustes (`mac_root`, `drive.root` **y las
 exclusiones**) solo se cambian si no hay repos `EnMac` ni traslados en cola: agregar una exclusión

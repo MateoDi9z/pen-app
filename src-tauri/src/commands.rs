@@ -9,7 +9,7 @@ use crate::engine::{
 use crate::events::{Event, JobInfo, JobKind, RepoKey, Sink};
 use crate::library::{scan_repos, suggest_steps as suggest};
 use crate::setup::{SetupQueue, SetupStatus, expand_steps};
-use crate::state::{Location, RepoState, delete_snapshot, reconcile, repo_key, save_snapshot};
+use crate::state::{Location, RepoState, delete_repo_data, reconcile, repo_key, save_snapshot};
 use crate::worker::{Shared, Worker};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -414,7 +414,7 @@ pub fn do_resolve_both(m: &Mutex<Shared>, queue: &[JobInfo], project: &str, repo
         let mut bin = trash::TrashContext::default();
         bin.set_delete_method(DeleteMethod::NsFileManager);
         bin.delete(&p.mac).map_err(|e| format!("No pude mandar {} a la Papelera: {e}", p.mac.display()))?;
-        delete_snapshot(&sh.data_dir, project, repo).map_err(s)?;
+        delete_repo_data(&sh.data_dir, project, repo).map_err(s)?;
         sh.state.repos.insert(rk, RepoState { location: Location::Drive, pending_clean: vec![] });
         sh.state.save(&sh.data_dir).map_err(s)?;
         Ok(None)

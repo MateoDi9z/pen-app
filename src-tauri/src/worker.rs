@@ -6,7 +6,7 @@ use crate::engine::{
 };
 use crate::events::{Event, JobInfo, JobKind, JobResult, RepoKey, Sink};
 use crate::setup::{SetupQueue, SetupStatus, expand_steps};
-use crate::state::{Location, RepoState, State, delete_snapshot, load_snapshot, repo_key, save_snapshot};
+use crate::state::{Location, RepoState, State, delete_repo_data, load_snapshot, repo_key, save_snapshot};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -327,7 +327,7 @@ impl Inner {
                     rs.location = Location::Drive;
                     rs.pending_clean.clear();
                 });
-                if let Err(e) = delete_snapshot(&cx.data_dir, &k.project, &k.repo) {
+                if let Err(e) = delete_repo_data(&cx.data_dir, &k.project, &k.repo) {
                     self.notice(format!("No pude borrar la foto del repo: {e}"));
                 }
                 for w in warnings {

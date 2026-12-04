@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::engine::{
-    EngineError, Result, Snapshot, fsutil, paths::{check_rel, join_rel}, purge_dir_contents,
+    Cancel, EngineError, Result, Snapshot, fsutil, paths::{check_rel, join_rel}, purge_dir_contents, remove_tree,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io, path::{Path, PathBuf}};
@@ -59,13 +59,21 @@ pub fn save_snapshot(data_dir: &Path, project_id: &str, repo_path: &str, snap: &
     fsutil::write_json_atomic(&snapshot_file(data_dir, project_id, repo_path)?, snap)
 }
 
-pub fn delete_snapshot(data_dir: &Path, project_id: &str, repo_path: &str) -> Result<()> {
-    let f = snapshot_file(data_dir, project_id, repo_path)?;
-    match std::fs::remove_file(&f) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(EngineError::Io { path: f, source }),
+/// Lo que se guarda de un repo mientras está en la Mac: su foto y su log de preparación. Se borra
+/// cuando deja de estar en la Mac, para que ir y volver no deje nada.
+pub fn delete_repo_data(data_dir: &Path, project_id: &str, repo_path: &str) -> Result<()> {
+    let snap = snapshot_file(data_dir, project_id, repo_path)?;
+    let log = join_rel(&data_dir.join("logs").join(project_id), repo_path).join("setup.log");
+    for f in [snap, log] {
+        match std::fs::remove_file(&f) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(EngineError::Io { path: f, source }),
+        }
+        // la carpeta del repo, si quedó vacía (nunca una con otros repos adentro)
+        let _ = f.parent().map(std::fs::remove_dir);
     }
+    Ok(())
 }
 
 /// `drive_exists = None` significa pendrive desconectado.
@@ -107,7 +115,7 @@ pub fn reconcile(cfg: &Config, st: &mut State, data_dir: &Path, purge_staging: b
                 warns.push(format!("{} / {}: {a}", project.name, repo.path));
             }
             if loc == Location::Drive && stored_loc != Some(Location::Drive) {
-                if let Err(e) = delete_snapshot(data_dir, &project.id, &repo.path) {
+                if let Err(e) = delete_repo_data(data_dir, &project.id, &repo.path) {
                     warns.push(e.to_string());
                 }
             }
@@ -123,8 +131,19 @@ pub fn reconcile(cfg: &Config, st: &mut State, data_dir: &Path, purge_staging: b
         st.repos.remove(&key);
         // la clave es "<project_id>/<repo_path>"; el id nunca lleva "/"
         if let Some((pid, rp)) = key.split_once('/') {
-            if let Err(e) = delete_snapshot(data_dir, pid, rp) {
+            if let Err(e) = delete_repo_data(data_dir, pid, rp) {
                 warns.push(e.to_string());
+            }
+        }
+    }
+    // Logs de proyectos que ya no están en la config.
+    if purge_staging {
+        let logs = data_dir.join("logs");
+        for e in std::fs::read_dir(&logs).into_iter().flatten().flatten() {
+            if !cfg.projects.iter().any(|p| *p.id == *e.file_name()) {
+                if let Err(e) = remove_tree(&e.path(), &logs, &Cancel::default()) {
+                    warns.push(e.to_string());
+                }
             }
         }
     }
@@ -170,8 +189,11 @@ mod tests {
         save_snapshot(d, "p", ".", &snap(2)).unwrap();
         assert_eq!(load_snapshot(d, "p", "web/frontend").unwrap(), snap(1));
         assert_eq!(load_snapshot(d, "p", ".").unwrap(), snap(2));
-        delete_snapshot(d, "p", ".").unwrap();
-        delete_snapshot(d, "p", ".").unwrap(); // ya no existe: Ok
+        std::fs::create_dir_all(d.join("logs/p")).unwrap();
+        std::fs::write(d.join("logs/p/setup.log"), "x").unwrap();
+        delete_repo_data(d, "p", ".").unwrap();
+        delete_repo_data(d, "p", ".").unwrap(); // ya no existe: Ok
+        assert!(!d.join("logs/p/setup.log").exists());
         assert!(load_snapshot(d, "p", ".").unwrap().is_empty());
         assert_eq!(load_snapshot(d, "p", "web/frontend").unwrap(), snap(1));
         assert!(load_snapshot(d, "a/b", "x").is_err());
@@ -237,10 +259,17 @@ mod tests {
         let mut st = st_with(Location::Mac);
         st.repos.insert(repo_key("gone", "x/y"), RepoState { location: Location::Both, pending_clean: vec![] });
         save_snapshot(&f.data, "gone", "x/y", &snap(1)).unwrap();
+        for log in ["logs/gone/x/y/setup.log", "logs/viejo/z/setup.log", "logs/p/r/setup.log"] {
+            fs::create_dir_all(f.data.join(log).parent().unwrap()).unwrap();
+            fs::write(f.data.join(log), "x").unwrap();
+        }
         let w = reconcile(&f.cfg, &mut st, &f.data, true);
         assert!(w.is_empty(), "{w:?}");
         assert!(!st.repos.contains_key(&repo_key("gone", "x/y")));
         assert!(load_snapshot(&f.data, "gone", "x/y").unwrap().is_empty());
+        // los logs de proyectos que ya no existen se van; el del repo prestado queda
+        assert!(!f.data.join("logs/gone").exists() && !f.data.join("logs/viejo").exists());
+        assert!(f.data.join("logs/p/r/setup.log").exists());
     }
     #[test] fn reconcile_without_purge_keeps_staging() {
         let f = fx();
