@@ -48,6 +48,12 @@ pub fn bring(p: &RepoPaths, ex: &Excludes, progress: ProgressFn, cancel: &Cancel
     emit(progress, Phase::Finishing, files, needed);
     // El repo ya está en su lugar: un fallo acá es un aviso, no un error.
     let mut warnings = Vec::new();
+    if !scan.unverified_dirs.is_empty() {
+        warnings.push(format!(
+            "No pude consultar git en estas carpetas: no se copiaron y no se borran del pendrive: {}",
+            scan.unverified_dirs.join(", ")
+        ));
+    }
     match linked_worktrees(&p.mac, &snap) {
         Ok(wts) => {
             if let Err(err) = repair_worktrees(&p.mac, &wts) {
@@ -177,6 +183,26 @@ mod tests {
         assert!(s.is_some() && s < c && c < v && v < f, "{s:?} {c:?} {v:?} {f:?}");
         let last = seen.iter().rev().find(|p| p.phase == Phase::Copying).unwrap();
         assert_eq!(last.files_done, last.files_total);
+    }
+
+    #[test]
+    fn bring_with_dead_worktree_link_warns_and_keeps_unverified_dirs() {
+        let e = env("p", "r");
+        repo_with_worktree(&e.paths.drive);
+        write(&e.paths.drive, ".worktrees/wt/node_modules/x", "1");
+        write(&e.paths.drive, ".worktrees/wt/.git", "gitdir: /no/existe/.git/worktrees/wt\n");
+        let out = bring(&e.paths, &Excludes::default(), &noop_progress(), &Cancel::default()).unwrap();
+        assert!(out.regen_dirs.is_empty(), "{:?}", out.regen_dirs);
+        assert!(
+            out.warnings.iter().any(|w| w.contains("No pude consultar git") && w.contains(".worktrees/wt/node_modules")),
+            "{:?}",
+            out.warnings
+        );
+        assert!(!e.paths.mac.join(".worktrees/wt/node_modules").exists());
+        assert!(e.paths.drive.join(".worktrees/wt/node_modules/x").exists());
+        // los enlaces de la Mac quedan arreglados (W1)
+        let common = git_out(&e.paths.mac.join(".worktrees/wt"), &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+        assert_eq!(fs::canonicalize(common).unwrap(), fs::canonicalize(e.paths.mac.join(".git")).unwrap());
     }
 
     #[test]

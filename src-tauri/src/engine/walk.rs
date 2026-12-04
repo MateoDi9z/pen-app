@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const TMP_SUFFIX: &str = ".penapp-tmp";
+pub const TMP_SUFFIX: &str = ".penapp-tmp";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Excludes {
@@ -35,6 +35,8 @@ impl Default for Excludes {
 pub struct WalkOutput {
     pub snapshot: Snapshot,
     pub regen_dirs: Vec<String>,
+    /// Candidatas donde `git ls-files` falló: no se copian ni se comparan, y nunca se borran.
+    pub unverified_dirs: Vec<String>,
     pub stale_tmp: Vec<String>,
 }
 
@@ -110,7 +112,11 @@ impl State<'_> {
                     .map(|c| if gr.is_empty() { c.clone() } else { c[gr.len() + 1..].to_string() })
                     .collect();
                 let abs_root = if gr.is_empty() { self.root.to_path_buf() } else { self.root.join(&gr) };
-                let tracked = tracked_under(&abs_root, &rels)?;
+                // Sin git no se sabe si hay algo versionado adentro: se excluyen pero nunca se borran.
+                let Ok(tracked) = tracked_under(&abs_root, &rels) else {
+                    self.out.unverified_dirs.extend(cands);
+                    continue;
+                };
                 for (c, r) in cands.into_iter().zip(&rels) {
                     if tracked.contains(r) {
                         self.out.snapshot.insert(c.clone(), Kind::Dir);
@@ -132,6 +138,7 @@ pub fn walk(root: &Path, ex: &Excludes, cancel: &Cancel) -> Result<WalkOutput> {
     st.resolve_candidates()?;
     let mut out = st.out;
     out.regen_dirs.sort();
+    out.unverified_dirs.sort();
     out.stale_tmp.sort();
     Ok(out)
 }
@@ -239,6 +246,20 @@ mod tests {
         let o = run(&root);
         assert!(o.snapshot.contains_key(".worktrees/wt/.git"));
         assert!(o.regen_dirs.contains(&".worktrees/wt/node_modules".to_string()));
+    }
+
+    #[test]
+    fn walk_survives_worktree_with_dead_gitdir() {
+        let (_t, root) = tmp();
+        crate::engine::testutil::repo_with_worktree(&root);
+        write(&root, ".worktrees/wt/node_modules/x", "1");
+        write(&root, ".worktrees/wt/.git", "gitdir: /no/existe/.git/worktrees/wt\n");
+        write(&root, "node_modules/y", "1");
+        let o = run(&root);
+        assert_eq!(o.unverified_dirs, vec![".worktrees/wt/node_modules"]);
+        assert_eq!(o.regen_dirs, vec!["node_modules"]);
+        assert!(!o.snapshot.keys().any(|k| k.contains("node_modules")));
+        assert!(o.snapshot.contains_key(".worktrees/wt/.git"));
     }
 
     #[test]
