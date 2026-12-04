@@ -1,3 +1,4 @@
+import { getVersion } from '@tauri-apps/api/app'
 import * as api from './api'
 import { isPermissionGranted, requestPermission, sendNotification } from '@tauri-apps/plugin-notification'
 import type { Event, JobInfo, JobResult, Progress, RepoKey, View } from './api'
@@ -6,7 +7,7 @@ export type Dialog =
   | { kind: 'both'; project: string; repo: string }
   | { kind: 'conflicts'; project: string; repo: string }
   | { kind: 'project'; id: string | null }
-  | { kind: 'settings' }
+  | { kind: 'settings'; welcome?: boolean }
   | { kind: 'log'; project: string; repo: string }
 
 export const keyOf = (k: RepoKey) => `${k.project}/${k.repo}`
@@ -34,6 +35,8 @@ export const store = $state({
   logs: { open: false, key: null as string | null },
   /** permiso de notificaciones, cacheado tras pedirlo una vez */
   notifGranted: null as boolean | null,
+  /** versión publicada más nueva que la instalada, si hay */
+  update: null as string | null,
 })
 
 let sample: { jobId: number; bytes: number; t: number } | null = null
@@ -104,6 +107,8 @@ export async function refresh(): Promise<void> {
         store.queue = v.queue
         store.view = v
         store.error = null
+        // primera vez: elegir las carpetas antes que nada (se repite hasta que se guarden)
+        if (v.first_run && !store.dialog) store.dialog = { kind: 'settings', welcome: true }
       } catch (e) {
         store.error = String(e)
       }
@@ -171,4 +176,27 @@ export function handleEvent(e: Event) {
 export async function start() {
   await api.onEvent(handleEvent)
   await refresh()
+  checkUpdate()
+}
+
+/** ¿`a` (X.Y.Z) es más nueva que `b`? */
+export function newer(a: string, b: string) {
+  const x = a.split('.').map(Number), y = b.split('.').map(Number)
+  for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0)
+  return false
+}
+
+/** Una sola consulta al abrir la app: nada de chequeos periódicos. */
+async function checkUpdate() {
+  if (import.meta.env.DEV) return
+  try {
+    const [cur, r] = await Promise.all([
+      getVersion(),
+      fetch('https://api.github.com/repos/MateoDi9z/pen-app/releases/latest').then((r) => (r.ok ? r.json() : null)),
+    ])
+    const latest = typeof r?.tag_name === 'string' ? r.tag_name.replace(/^v/, '') : null
+    if (latest && /^\d+\.\d+\.\d+$/.test(latest) && newer(latest, cur)) store.update = latest
+  } catch {
+    // sin internet no hay aviso de actualización
+  }
 }

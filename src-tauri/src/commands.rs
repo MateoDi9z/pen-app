@@ -79,6 +79,8 @@ pub struct ProjectView {
 
 #[derive(Serialize)]
 pub struct View {
+    /// Todavía no hay `config.json`: la UI pide las carpetas una vez.
+    pub first_run: bool,
     pub mac_root: String,
     pub mac_free: u64,
     pub drive: DriveView,
@@ -121,6 +123,7 @@ fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec
         })
         .collect();
     Ok(View {
+        first_run: !sh.data_dir.join("config.json").exists(),
         mac_root: c.mac_root.to_string_lossy().into_owned(),
         mac_free,
         drive: DriveView {
@@ -842,6 +845,63 @@ pub async fn force_eject(core: Cx<'_>, pids: Vec<i32>) -> Result<(), String> {
     .await
 }
 
+/// Último release publicado (lo arma `.github/workflows/release.yml`).
+const LATEST_APP: &str = "https://github.com/MateoDi9z/pen-app/releases/latest/download/PENAPP-aarch64.app.tar.gz";
+
+/// La `.app` que está corriendo; `None` en desarrollo (`just dev` no corre desde un bundle).
+fn running_bundle(exe: &Path) -> Option<PathBuf> {
+    exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf)
+}
+
+/// Baja la última versión al lado de `bundle` (mismo disco) y la cambia por la actual con dos
+/// renames: si el segundo falla, la vieja vuelve a su lugar.
+fn install_latest(bundle: &Path) -> Result<(), String> {
+    let parent = bundle.parent().ok_or("No encuentro dónde está instalada la app.")?;
+    let tmp = parent.join(format!(".penapp-update-{}", crate::engine::fsutil::unique_name()));
+    std::fs::create_dir(&tmp).map_err(|e| format!("No puedo escribir en {}: {e}", parent.display()))?;
+    let res = (|| {
+        let ok = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"/usr/bin/curl -fsSL "$1" | /usr/bin/tar -xz -C "$2""#, "sh", LATEST_APP])
+            .arg(&tmp)
+            .status()
+            .is_ok_and(|s| s.success());
+        let new = tmp.join("PENAPP.app");
+        if !ok || !new.join("Contents/MacOS").is_dir() {
+            return Err("No pude bajar la versión nueva. ¿Hay internet?".to_string());
+        }
+        let old = tmp.join("anterior.app");
+        std::fs::rename(bundle, &old).map_err(|e| format!("No pude reemplazar la app: {e}"))?;
+        if let Err(e) = std::fs::rename(&new, bundle) {
+            let _ = std::fs::rename(&old, bundle);
+            return Err(format!("No pude reemplazar la app: {e}"));
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&tmp); // con la versión anterior adentro
+    res
+}
+
+#[tauri::command]
+/// Instala la última versión y abre la nueva. Solo con la cola y la preparación quietas.
+pub async fn update_app(app: tauri::AppHandle, core: Cx<'_>) -> Result<(), String> {
+    let bundle = blocking(core, |c| {
+        if !c.worker.queue().is_empty() {
+            return Err("Hay traslados en curso: esperá a que terminen para actualizar.".into());
+        }
+        if c.setup.busy() {
+            return Err("Se está preparando un repo: esperá a que termine para actualizar.".into());
+        }
+        let exe = std::env::current_exe().map_err(s)?;
+        let bundle = running_bundle(&exe).ok_or("Solo se actualiza la app instalada, no la de desarrollo.")?;
+        install_latest(&bundle)?;
+        Ok(bundle)
+    })
+    .await?;
+    std::process::Command::new("/usr/bin/open").arg("-n").arg(&bundle).spawn().map_err(s)?;
+    app.exit(0);
+    Ok(())
+}
+
 #[tauri::command]
 /// Lo que ocupan esos repos del proyecto en la Mac o en el pendrive, con dependencias y todo.
 pub async fn repos_size(core: Cx<'_>, project: String, repos: Vec<String>, mac: bool) -> Result<u64, String> {
@@ -1027,6 +1087,10 @@ mod tests {
             Holder { pid: 10, name: "node".into(), path: Some("/Volumes/D/app".into()) },
             Holder { pid: 30, name: "zsh".into(), path: None },
         ]);
+    }
+    #[test] fn running_bundle_only_inside_an_app() {
+        assert_eq!(running_bundle(Path::new("/Applications/PENAPP.app/Contents/MacOS/PENAPP")), Some(PathBuf::from("/Applications/PENAPP.app")));
+        assert_eq!(running_bundle(Path::new("/x/src-tauri/target/debug/penapp")), None);
     }
     #[test] fn volume_of_takes_the_disk_under_volumes() {
         assert_eq!(volume_of(Path::new("/Volumes/Mi Disco/pruebas/x")), Some(PathBuf::from("/Volumes/Mi Disco")));

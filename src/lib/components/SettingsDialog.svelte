@@ -12,13 +12,15 @@
   const DEFAULT_FILES = ['.DS_Store']
 
   const v = store.view!
+  const welcome = store.dialog?.kind === 'settings' && !!store.dialog.welcome
   let macRoot = $state(v.mac_root)
   let driveName = $state(v.drive.name)
   let driveRoot = $state(v.drive.root)
   let dirs = $state(v.excludes.dirs.join('\n'))
   let files = $state(v.excludes.files.join('\n'))
   let error = $state('')
-  const close = () => (store.dialog = null)
+  // la bienvenida no se cierra sin guardar: sin carpetas la app no sirve
+  const close = () => { if (!welcome) store.dialog = null }
   const lines = (s: string) => s.split('\n').map((l) => l.trim()).filter(Boolean)
 
   async function pick(cur: string) {
@@ -39,12 +41,21 @@
     return ask(parts.join('\n\n'), { title: 'Exclusiones fuera de las de fábrica', kind: 'warning', okLabel: 'Guardar igual', cancelLabel: 'Revisar' })
   }
 
+  /** Al elegir la carpeta del disco, el nombre sale del volumen (`/Volumes/<nombre>/…`). */
+  async function pickDrive() {
+    const p = await pick(driveRoot)
+    if (!p) return
+    driveRoot = p
+    const vol = p.match(/^\/Volumes\/([^/]+)/)?.[1]
+    if (vol) driveName = vol
+  }
+
   async function save() {
     try {
       const ex = { dirs: lines(dirs), files: lines(files) }
       if (!(await confirmExcludes(ex))) return
       await saveSettings(macRoot.trim(), driveName.trim(), driveRoot.trim(), ex)
-      close()
+      store.dialog = null
       refresh()
     } catch (e) {
       error = String(e)
@@ -52,7 +63,10 @@
   }
 </script>
 
-<Modal title="Ajustes" onclose={close}>
+<Modal title={welcome ? '¡Bienvenido a PENAPP!' : 'Ajustes'} onclose={close}>
+  {#if welcome}
+    <p class="muted">Elegí una sola vez dónde trabajás en esta Mac y dónde guardás los proyectos en tu disco externo. Después lo podés cambiar en ⚙.</p>
+  {/if}
   <label>Carpeta de trabajo en la Mac
     <span class="field"><input type="text" bind:value={macRoot} /><button onclick={async () => (macRoot = (await pick(macRoot)) ?? macRoot)}>Elegir…</button></span>
   </label>
@@ -60,7 +74,7 @@
     <input type="text" bind:value={driveName} />
   </label>
   <label>Carpeta de proyectos en el pendrive
-    <span class="field"><input type="text" bind:value={driveRoot} /><button onclick={async () => (driveRoot = (await pick(driveRoot)) ?? driveRoot)}>Elegir…</button></span>
+    <span class="field"><input type="text" bind:value={driveRoot} /><button onclick={pickDrive}>Elegir…</button></span>
   </label>
   <label>Carpetas regenerables (no viajan y al traer se borran del pendrive), una por línea
     <textarea rows="4" bind:value={dirs}></textarea>
@@ -70,7 +84,7 @@
   </label>
   {#if error}<p class="err">{error}</p>{/if}
   {#snippet footer()}
-    <button onclick={close}>Cancelar</button>
+    {#if !welcome}<button onclick={close}>Cancelar</button>{/if}
     <button class="primary" onclick={save}>Guardar</button>
   {/snippet}
 </Modal>
@@ -79,4 +93,5 @@
   label { display: flex; flex-direction: column; gap: 4px; }
   .field { display: flex; gap: 8px; }
   .field input { flex: 1; }
+  .muted { color: var(--muted); margin: 0; }
 </style>

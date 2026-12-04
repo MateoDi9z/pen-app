@@ -46,6 +46,8 @@ Mac mientras trabajás.
 - ⏏️ **Expulsar** el pendrive desde la app, y si algo lo está usando, te muestra qué procesos son y
   los puede cerrar (con tu confirmación).
 - 🖥️ Abrir cualquier repo en **Finder** o en una pestaña de **Warp** con un click.
+- ⬆️ **Se actualiza sola**: al abrir te avisa si hay una versión nueva y la instala con un botón.
+- 👋 **Primera vez guiada**: te pide la carpeta de la Mac y la del disco externo, una sola vez.
 
 ## Garantías
 

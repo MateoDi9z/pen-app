@@ -397,6 +397,15 @@ archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de
 - Tema claro/oscuro según macOS. Textos en español.
 - Notificación del sistema al terminar una operación si la ventana no tiene foco.
 
+### Primera vez y actualizaciones
+
+- Sin `config.json` (primera vez), la app abre Ajustes como bienvenida y no deja cerrarla sin
+  guardar: la carpeta de la Mac y la del disco externo (el nombre del disco sale del volumen).
+- Al abrir, una sola consulta a la API de GitHub por el último release. Si es más nuevo aparece
+  **Actualizar a vX.Y.Z**: baja `PENAPP-aarch64.app.tar.gz` al lado de la app instalada, la
+  reemplaza con dos renames (si falla, vuelve la anterior) y abre la nueva. Se niega con traslados
+  o preparaciones en curso, y en desarrollo.
+
 ## 17. Errores y feedback
 
 - Todo error se muestra en español, diciendo qué pasó, si se perdió algo (casi siempre "no se tocó

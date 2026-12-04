@@ -1,7 +1,7 @@
 <script lang="ts">
   import { ask } from '@tauri-apps/plugin-dialog'
   import logo from '../../assets/logo.svg'
-  import { driveHolders, ejectDrive, forceEject } from '../api'
+  import { driveHolders, ejectDrive, forceEject, updateApp } from '../api'
   import { refresh, store } from '../store.svelte'
 
   let ejecting = $state(false)
@@ -24,6 +24,19 @@
     } finally {
       ejecting = false
       refresh()
+    }
+  }
+
+  let updating = $state(false)
+  async function update() {
+    if (!(await ask(`Se baja PENAPP v${store.update}, se reemplaza esta versión y se vuelve a abrir.`, { title: 'Actualizar', okLabel: 'Actualizar', cancelLabel: 'Ahora no' }))) return
+    updating = true
+    try {
+      await updateApp() // si sale bien, la app se cierra y abre la nueva
+    } catch (e) {
+      store.notices.push(String(e))
+    } finally {
+      updating = false
     }
   }
 
@@ -69,6 +82,11 @@
   <img src={logo} alt="" width="22" height="22" />
   <strong>PENAPP</strong>
   <span class="pill" class:ok={d?.status === 'connected'}>{pill}</span>
+  {#if store.update}
+    <button class="primary" disabled={updating || busy} title={busy ? 'Hay traslados en curso: esperá a que terminen.' : ''} onclick={update}>
+      {updating ? 'Actualizando…' : `⬆ Actualizar a v${store.update}`}
+    </button>
+  {/if}
   {#if d?.status !== 'disconnected' && d}
     <button
       disabled={ejecting || busy}

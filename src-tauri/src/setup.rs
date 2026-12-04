@@ -370,6 +370,12 @@ impl SetupQueue {
         }
     }
 
+    /// ¿Hay algo preparándose o en cola?
+    pub fn busy(&self) -> bool {
+        let st = self.0.lock();
+        st.running.is_some() || !st.queue.is_empty()
+    }
+
     pub fn status(&self, repo: &RepoKey) -> SetupStatus {
         self.0.lock().statuses.get(repo).cloned().unwrap_or(SetupStatus::Idle)
     }

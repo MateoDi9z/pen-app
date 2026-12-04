@@ -50,6 +50,7 @@ export type ProjectView = {
   repos: RepoView[]
 }
 export type View = {
+  first_run: boolean
   mac_root: string
   mac_free: number
   drive: { id: string; name: string; root: string; status: DriveStatus; free: number | null }
@@ -88,6 +89,7 @@ export const resolveBoth = (project: string, repo: string, keepMac: boolean) =>
 export const retrySetup = (project: string, repo: string) => invoke<void>('retry_setup', { project, repo })
 export const cancelSetup = (project: string, repo: string) => invoke<void>('cancel_setup', { project, repo })
 export const readLog = (project: string, repo: string) => invoke<string>('read_log', { project, repo })
+export const updateApp = () => invoke<void>('update_app')
 export const ejectDrive = () => invoke<void>('eject_drive')
 export type Holder = { pid: number; name: string; path: string | null }
 export const driveHolders = () => invoke<Holder[]>('drive_holders')
