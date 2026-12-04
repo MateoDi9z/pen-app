@@ -1,4 +1,6 @@
 use super::error::{EngineError, IoCtx, Result};
+use super::fsutil::write_atomic;
+use super::paths::{check_rel, guard};
 use super::snapshot::{Kind, Snapshot};
 use std::{collections::HashSet, fs, path::{Path, PathBuf}, process::Command};
 
@@ -53,19 +55,44 @@ fn git_failed(out: &std::process::Output) -> EngineError {
     EngineError::Git(String::from_utf8_lossy(&out.stderr).trim().to_string())
 }
 
-/// `git worktree repair` sobre los worktrees dados (rutas relativas a `repo`).
+/// Reescribe los dos enlaces de cada worktree (rutas relativas a `repo`, dentro del repo) para que
+/// apunten a `repo`. No usa `git worktree repair`: ese también reescribe worktrees de afuera del repo.
+/// Sigue con los demás si uno falla y al final devuelve todos los errores juntos.
 pub fn repair_worktrees(repo: &Path, worktrees: &[String]) -> Result<()> {
     if worktrees.is_empty() || !repo.join(".git").is_dir() {
         return Ok(());
     }
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["worktree", "repair"])
-        .args(worktrees.iter().map(|w| repo.join(w)))
-        .output()
-        .at(repo)?;
-    if out.status.success() { Ok(()) } else { Err(git_failed(&out)) }
+    let errs: Vec<String> =
+        worktrees.iter().filter_map(|wt| repair_one(repo, wt).err().map(|e| format!("{wt}: {e}"))).collect();
+    if errs.is_empty() { Ok(()) } else { Err(EngineError::Git(errs.join("; "))) }
+}
+
+fn repair_one(repo: &Path, wt: &str) -> Result<()> {
+    check_rel(wt)?;
+    let link = repo.join(wt).join(".git");
+    guard(&link, repo)?;
+    let text = fs::read_to_string(&link).at(&link)?;
+    let gitdir = text.lines().find_map(|l| l.strip_prefix("gitdir:")).map(str::trim).unwrap_or_default();
+    if !gitdir.starts_with('/') {
+        return Ok(()); // relativo: sobrevive a la movida
+    }
+    let id = Path::new(gitdir).file_name().ok_or_else(|| EngineError::Invalid(format!("enlace raro: {gitdir}")))?;
+    let admin = repo.join(".git/worktrees").join(id);
+    let back = admin.join("gitdir");
+    guard(&back, repo)?;
+    if !admin.is_dir() {
+        return Err(EngineError::Invalid(format!("no existe {}", admin.display())));
+    }
+    // El registro tiene que ser de este worktree (no de otro con el mismo nombre, ej. de un repo anidado).
+    match fs::read_to_string(&back) {
+        Ok(old) if !old.trim_end().ends_with(&format!("/{wt}/.git")) => {
+            return Err(EngineError::Invalid(format!("{} es de otro worktree: {}", admin.display(), old.trim_end())));
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).at(&back),
+        _ => {}
+    }
+    write_atomic(&link, format!("gitdir: {}\n", admin.display()).as_bytes())?;
+    write_atomic(&back, format!("{}\n", link.display()).as_bytes())
 }
 
 /// Worktrees registrados que viven fuera del repo (no se mueven con él).
@@ -94,7 +121,7 @@ pub fn outside_worktrees(repo: &Path) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::testutil::{git, repo_with_worktree, write};
+    use crate::engine::testutil::{git, git_out, repo_with_worktree, write};
 
     #[test]
     fn linked_worktrees_ignores_submodules() {
@@ -117,6 +144,55 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         repair_worktrees(tmp.path(), &[]).unwrap();
         repair_worktrees(tmp.path(), &["a".to_string()]).unwrap();
+    }
+
+    fn common_dir(wt: &Path) -> PathBuf {
+        let out = git_out(wt, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+        fs::canonicalize(out).unwrap()
+    }
+
+    #[test]
+    fn repair_does_not_touch_external_worktrees() {
+        let (t, ext) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (root, ext) = (fs::canonicalize(t.path()).unwrap(), fs::canonicalize(ext.path()).unwrap().join("ext"));
+        let a = root.join("a");
+        repo_with_worktree(&a);
+        git(&a, &["worktree", "add", "-q", ext.to_str().unwrap(), "-b", "ext"]);
+        let before = fs::read_to_string(ext.join(".git")).unwrap();
+        let b = root.join("b");
+        assert!(Command::new("cp").arg("-Rp").arg(&a).arg(&b).status().unwrap().success());
+        let snap = crate::engine::walk(&b, &Default::default(), &Default::default()).unwrap().snapshot;
+        let wts = linked_worktrees(&b, &snap).unwrap();
+        assert_eq!(wts, vec![".worktrees/wt"]);
+        repair_worktrees(&b, &wts).unwrap();
+        assert_eq!(fs::read_to_string(ext.join(".git")).unwrap(), before, "tocó un worktree de afuera");
+        assert_eq!(common_dir(&b.join(".worktrees/wt")), b.join(".git"));
+        assert_eq!(common_dir(&a.join(".worktrees/wt")), a.join(".git"));
+    }
+
+    #[test]
+    fn repair_fixes_worktree_whose_gitdir_points_to_dead_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = fs::canonicalize(tmp.path()).unwrap().join("repo");
+        repo_with_worktree(&repo);
+        write(&repo, ".worktrees/wt/.git", "gitdir: /no/existe/.git/worktrees/wt\n");
+        repair_worktrees(&repo, &[".worktrees/wt".to_string()]).unwrap();
+        assert_eq!(common_dir(&repo.join(".worktrees/wt")), repo.join(".git"));
+        let back = fs::read_to_string(repo.join(".git/worktrees/wt/gitdir")).unwrap();
+        assert_eq!(back, format!("{}\n", repo.join(".worktrees/wt/.git").display()));
+    }
+
+    #[test]
+    fn repair_reports_worktree_without_admin_dir_and_fixes_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = fs::canonicalize(tmp.path()).unwrap().join("repo");
+        repo_with_worktree(&repo);
+        write(&repo, ".worktrees/otro/.git", "gitdir: /x/.git/worktrees/otro\n");
+        write(&repo, ".worktrees/wt/.git", "gitdir: /no/existe/.git/worktrees/wt\n");
+        let r = repair_worktrees(&repo, &[".worktrees/otro".to_string(), ".worktrees/wt".to_string()]);
+        assert!(matches!(&r, Err(EngineError::Git(m)) if m.contains(".worktrees/otro")), "{r:?}");
+        assert_eq!(fs::read_to_string(repo.join(".worktrees/otro/.git")).unwrap(), "gitdir: /x/.git/worktrees/otro\n");
+        assert_eq!(common_dir(&repo.join(".worktrees/wt")), repo.join(".git"));
     }
 
     #[test]
