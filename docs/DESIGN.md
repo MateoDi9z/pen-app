@@ -115,6 +115,10 @@ compilar esta app, no a los proyectos del usuario.
   `D = drive.root/dir/path`.
 - Un "repo" es normalmente una carpeta con `.git`, pero se permite agregar cualquier carpeta.
 - Los archivos sueltos en la carpeta del proyecto que no pertenecen a ningún repo no viajan.
+- **Sin superposiciones:** dos proyectos no pueden usar la misma carpeta ni una dentro de la otra, y
+  dentro de un proyecto dos repos tampoco (se moverían dos veces). `.penapp` no puede ser la carpeta
+  de un proyecto. Las raíces `mac_root` y `drive.root` no pueden ser la misma ni estar una dentro de
+  la otra.
 
 **Agregar proyecto:** nombre, logo (imagen que se copia a los datos de la app; si no hay, iniciales
 con color) y carpeta. La app escanea la carpeta en los dos lados (profundidad ≤ 4, sin entrar a
@@ -136,13 +140,16 @@ Más estados transitorios de UI: en cola, copiando, verificando, preparando, fal
 - *Quedarme con la de la Mac* → pasa a `EnMac` con foto = estado actual del pendrive. Al devolver,
   el pendrive queda espejo de la Mac copiando solo las diferencias.
 - *Quedarme con la del pendrive* → la carpeta de la Mac va a la **Papelera** de macOS; pasa a
-  `EnPendrive`.
+  `EnPendrive`. Se niega si esa carpeta es, contiene o está dentro de la copia de un repo prestado
+  (`EnMac`).
 
 Un repo que existe solo en la Mac (creado ahí) es `EnMac` con foto vacía: devolverlo copia todo.
 
 **Reconciliación al arrancar la app** (cubre cualquier corte a mitad de operación):
 - estado `EnPendrive` pero existe `M` → `EnAmbos`.
 - estado `EnMac` pero no existe `M` y sí `D` → `EnPendrive` (con aviso).
+- repos que ya no están en la config se olvidan (estado y foto), **salvo los `EnMac`**: una config
+  apartada por dañada no puede borrar la foto de un repo prestado.
 - se borran restos de `mac_root/.penapp/` (`incoming/`, `trash/`) y temporales `*.penapp-tmp`.
 
 ## 9. Traer (pendrive → Mac)
@@ -189,16 +196,27 @@ archivo → tamaño + mtime + permisos; symlink → destino; carpeta → existe.
    - *Usar la versión de la Mac*: antes de pisar, se copian las versiones del pendrive de esos
      archivos a `drive.root/.penapp/conflictos/<proyecto>/<repo>/<fecha>/` y después se aplica.
    - *Cancelar*: no cambia nada; el repo sigue en la Mac.
-5. **Aplicar** sobre el pendrive: carpetas nuevas → archivos (cada uno se escribe en
-   `.<nombre>.penapp-tmp` en la misma carpeta y se renombra encima) → symlinks → borrados de
-   archivos → borrados de carpetas (más profundas primero).
+5. **Aplicar** sobre el pendrive: primero los borrados, más profundos primero (incluye las rutas
+   que cambian de tipo, archivo ↔ carpeta; así también un cambio solo de mayúsculas es seguro en
+   APFS sin distinción de mayúsculas) → carpetas nuevas → archivos (cada uno se escribe en
+   `.<nombre>.penapp-tmp` en la misma carpeta y se renombra encima) → symlinks.
 6. **Durabilidad:** `fsync` por archivo escrito y un `F_FULLFSYNC` al final (sin esto el pendrive
    puede tener datos en su caché aunque la escritura "terminó").
-7. **Verificar:** recorrer `D` de nuevo y exigir `D == M` en todo. Si no, error: no se borra nada
-   de la Mac y el repo sigue `EnMac`.
-8. **Liberar la Mac:** renombrar `M` → `mac_root/.penapp/trash/<uuid>` (instantáneo), marcar
-   `EnPendrive`, borrar la foto, y borrar `trash/<uuid>` en segundo plano.
-9. **Worktrees:** reparar enlaces en `D` (§13).
+7. **Verificar:** recorrer `D` de nuevo, después `M`, y exigir `D == M` en todo. Si no, error: no
+   se borra nada de la Mac y el repo sigue `EnMac`.
+8. **Liberar la Mac:** renombrar `M` → `mac_root/.penapp/trash/<uuid>` (instantáneo: desde ahí
+   nadie puede escribir por la ruta de `M`) y **recién ahí confirmar** que la copia movida sigue
+   igual al recorrido de `M` del paso 7, sin git (los `.git` de los worktrees todavía apuntan a la
+   ruta vieja): cada entrada con tipo/tamaño/mtime/permisos y cada carpeta leída para encontrar
+   entradas nuevas (se ignora lo mismo que ignora el recorrido). Así no se pierde una edición
+   hecha durante la verificación.
+   - Si algo cambió: la copia vuelve a `M` y el devolver falla (reintentar lleva el cambio). Si
+     algo recreó `M` mientras tanto, eso se aparta a `mac_root/.penapp/rescate/<uuid>` (nunca se
+     borra solo) y vuelve la copia completa: devolver después una copia parcial borraría del
+     pendrive todo lo que le falta.
+   - Si coincide: marcar `EnPendrive`, borrar la foto y borrar `trash/<uuid>` en segundo plano (la
+     papelera solo se vacía después de un devolver exitoso o al arrancar).
+9. **Worktrees:** reescribir los enlaces en `D` (§13).
 
 Si se desconecta el pendrive a mitad: se aborta, el repo sigue `EnMac` y la copia de la Mac está
 intacta. El pendrive puede quedar con parte de los archivos ya actualizados (cada uno completo,
@@ -230,6 +248,12 @@ archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de
 - Las carpetas excluidas no se copian ni se comparan. **Al traer, se borran del pendrive** (§9
   paso 9) y la preparación las genera en la Mac (§12). Al devolver, se van con la copia de la Mac.
   En el pendrive nunca se instalan dependencias.
+- Si `git ls-files` falla para el repo o worktree que contiene una carpeta de la lista (ej. un
+  worktree con el enlace roto), la carpeta se excluye igual pero **no se borra** del pendrive y
+  traer avisa cuáles quedaron sin copiar.
+- **La lista se valida:** solo nombres sueltos (sin `/`, ni `.` ni `..`); `.git` y `.penapp` no se
+  pueden excluir. En Ajustes, las etiquetas dicen qué pasa ("al traer se borran del pendrive",
+  "se pierden al devolver") y un nombre fuera de la lista de fábrica pide confirmación.
 
 ## 12. Preparar (instalar / compilar)
 
@@ -288,11 +312,17 @@ archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de
 
 - Los worktrees que están dentro del repo (ej. `.worktrees/ui-v3`) viajan con él; sus carpetas
   regenerables se excluyen igual.
-- Después de cada movida, en el destino: `git -C <repo> worktree repair <ruta de cada worktree>`,
-  que arregla los dos sentidos del enlace. Se hace **antes** de dar el repo por listo: hasta ese
-  momento el `.git` del worktree copiado apunta al repo del pendrive y git operaría sobre el otro
-  lado. Si `repair` falla, la movida no se deshace (ya está verificada): queda un aviso para correr
-  `git worktree repair` a mano.
+- Después de cada movida, en el destino, PENAPP reescribe los dos archivos del enlace de cada
+  worktree que está dentro del repo: `<worktree>/.git` (`gitdir: <repo>/.git/worktrees/<id>`) y
+  `<repo>/.git/worktrees/<id>/gitdir` (`<worktree>/.git`), con escritura atómica y las guardas del
+  motor. **No se usa `git worktree repair`**: corrido en una copia, también reescribe el `.git` de
+  los worktrees registrados fuera del repo para que apunten a la copia. Los enlaces relativos se
+  dejan como están; si `.git/worktrees/<id>` no existe o es de otro worktree, ese no se toca y se
+  avisa.
+- Al traer se hace **antes** de dar el repo por listo (hasta ese momento el `.git` del worktree
+  copiado apunta al repo del pendrive y git operaría sobre el otro lado); al devolver, después de
+  confirmar y liberar la Mac. Si falla, la movida no se deshace (ya está verificada): queda un aviso
+  para correr `git worktree repair` a mano.
 - No se cambia la config de git del usuario (nada de `worktree.useRelativePaths`).
 - Worktrees que viven fuera del repo no se gestionan (se avisa si `git worktree list` los muestra).
 
