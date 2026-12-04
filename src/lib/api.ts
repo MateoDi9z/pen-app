@@ -89,6 +89,9 @@ export const retrySetup = (project: string, repo: string) => invoke<void>('retry
 export const cancelSetup = (project: string, repo: string) => invoke<void>('cancel_setup', { project, repo })
 export const readLog = (project: string, repo: string) => invoke<string>('read_log', { project, repo })
 export const ejectDrive = () => invoke<void>('eject_drive')
+export type Holder = { pid: number; name: string; path: string | null }
+export const driveHolders = () => invoke<Holder[]>('drive_holders')
+export const forceEject = (pids: number[]) => invoke<void>('force_eject', { pids })
 export const reposSize = (project: string, repos: string[], mac: boolean) =>
   invoke<number>('repos_size', { project, repos, mac })
 export const openIn = (project: string, repo: string, mac: boolean, finder: boolean) =>

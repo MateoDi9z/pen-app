@@ -346,6 +346,10 @@ archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de
 - Desconexión a mitad de copia: los errores de E/S abortan rápido con mensaje claro (§10).
 - Botón **Expulsar** en la barra de arriba: `diskutil eject /Volumes/<disco>` (como Finder). Se
   niega si la cola tiene traslados o limpiezas; si algo usa el disco, muestra el error de diskutil.
+- Si expulsar falla aparece **Forzar…**: lista con `lsof +f` los procesos del usuario que tienen algo
+  abierto en el disco (nombre, PID y carpeta), pide confirmación, manda SIGTERM (SIGKILL a los 3 s a
+  los que sigan) y vuelve a expulsar. Solo cierra pids que siguen usando el disco al confirmar; los
+  del sistema (Spotlight) no se ven ni se tocan.
 
 ## 15. Espacio libre
 

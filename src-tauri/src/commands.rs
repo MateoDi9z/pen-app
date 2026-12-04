@@ -738,25 +738,106 @@ fn volume_of(root: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Disco del pendrive, si la cola no lo está usando.
+fn drive_volume(c: &Core) -> Result<PathBuf, String> {
+    if !c.worker.queue().is_empty() {
+        return Err("Hay traslados o limpiezas en curso: esperá a que terminen para expulsar.".into());
+    }
+    let root = lock(&c.shared).config.drives.first().map(|d| d.root.clone()).ok_or("No hay ningún disco configurado.")?;
+    volume_of(&root).ok_or_else(|| format!("{} no está en un disco externo.", root.display()))
+}
+
+fn eject(vol: &Path) -> Result<(), String> {
+    let out = std::process::Command::new("/usr/sbin/diskutil")
+        .arg("eject")
+        .arg(vol)
+        .output()
+        .map_err(|e| format!("No pude correr diskutil: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let why = [&out.stderr, &out.stdout].map(|b| String::from_utf8_lossy(b).trim().to_string()).into_iter().find(|t| !t.is_empty()).unwrap_or_default();
+    Err(format!("No pude expulsar {} ({why}). ¿Hay una terminal, un editor o Finder abiertos ahí?", vol.display()))
+}
+
+/// Un proceso con algo abierto en el disco; `path`: el primero que tiene abierto (suele ser su carpeta).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Holder {
+    pub pid: i32,
+    pub name: String,
+    pub path: Option<String>,
+}
+
+/// Lee la salida de `lsof -F pcn`, sin contar `me` ni pids que no sean de un proceso común.
+fn parse_lsof(out: &str, me: i32) -> Vec<Holder> {
+    let mut v: Vec<Holder> = vec![];
+    let mut cur = false;
+    for line in out.lines() {
+        match line.split_at_checked(1) {
+            Some(("p", pid)) => {
+                let pid = pid.parse::<i32>().ok().filter(|&p| p > 1 && p != me);
+                cur = pid.is_some();
+                v.extend(pid.map(|pid| Holder { pid, name: String::new(), path: None }));
+            }
+            Some(("c", name)) if cur => v.last_mut().into_iter().for_each(|h| h.name = name.into()),
+            Some(("n", path)) if cur => v.last_mut().filter(|h| h.path.is_none()).into_iter().for_each(|h| h.path = Some(path.into())),
+            _ => {}
+        }
+    }
+    v
+}
+
+/// Procesos del usuario con algo abierto en `vol` (los de otros usuarios lsof no los ve).
+fn holders(vol: &Path) -> Result<Vec<Holder>, String> {
+    // lsof sale con 1 cuando no encuentra nada: alcanza con lo que escribió
+    let out = std::process::Command::new("/usr/sbin/lsof")
+        .args(["+c", "0", "-F", "pcn", "+f", "--"])
+        .arg(vol)
+        .output()
+        .map_err(|e| format!("No pude correr lsof: {e}"))?;
+    Ok(parse_lsof(&String::from_utf8_lossy(&out.stdout), std::process::id() as i32))
+}
+
+/// SIGTERM; a los que siguen vivos a los 3 s, SIGKILL.
+fn terminate(pids: &[i32]) {
+    // SAFETY: kill(2) con pids > 1 ya filtrados (nunca 0 ni -1, que irían a grupos o a todos).
+    let send = |p: i32, sig| unsafe { libc::kill(p, sig) };
+    let alive = |pids: &[i32]| pids.iter().copied().filter(|&p| send(p, 0) == 0).collect::<Vec<_>>();
+    let wait = |pids: &[i32], tries| {
+        for _ in 0..tries {
+            if alive(pids).is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    pids.iter().for_each(|&p| _ = send(p, libc::SIGTERM));
+    wait(pids, 30);
+    alive(pids).into_iter().for_each(|p| _ = send(p, libc::SIGKILL));
+    wait(pids, 20);
+}
+
 #[tauri::command]
 /// Expulsa el disco del pendrive (como Finder), si la cola no lo está usando.
 pub async fn eject_drive(core: Cx<'_>) -> Result<(), String> {
-    blocking(core, |c| {
-        if !c.worker.queue().is_empty() {
-            return Err("Hay traslados o limpiezas en curso: esperá a que terminen para expulsar.".into());
-        }
-        let root = lock(&c.shared).config.drives.first().map(|d| d.root.clone()).ok_or("No hay ningún disco configurado.")?;
-        let vol = volume_of(&root).ok_or_else(|| format!("{} no está en un disco externo.", root.display()))?;
-        let out = std::process::Command::new("/usr/sbin/diskutil")
-            .arg("eject")
-            .arg(&vol)
-            .output()
-            .map_err(|e| format!("No pude correr diskutil: {e}"))?;
-        if out.status.success() {
-            return Ok(());
-        }
-        let why = [&out.stderr, &out.stdout].map(|b| String::from_utf8_lossy(b).trim().to_string()).into_iter().find(|t| !t.is_empty()).unwrap_or_default();
-        Err(format!("No pude expulsar {} ({why}). ¿Hay una terminal, un editor o Finder abiertos ahí?", vol.display()))
+    blocking(core, |c| eject(&drive_volume(c)?)).await
+}
+
+#[tauri::command]
+/// Los procesos que no dejan expulsar el pendrive.
+pub async fn drive_holders(core: Cx<'_>) -> Result<Vec<Holder>, String> {
+    blocking(core, |c| holders(&drive_volume(c)?)).await
+}
+
+#[tauri::command]
+/// Cierra los procesos confirmados y expulsa. Solo se cierran los que siguen usando el disco:
+/// nunca un pid cualquiera que llegue de la UI.
+pub async fn force_eject(core: Cx<'_>, pids: Vec<i32>) -> Result<(), String> {
+    blocking(core, move |c| {
+        let vol = drive_volume(c)?;
+        let targets: Vec<i32> = holders(&vol)?.into_iter().map(|h| h.pid).filter(|p| pids.contains(p)).collect();
+        terminate(&targets);
+        eject(&vol)
     })
     .await
 }
@@ -939,6 +1020,13 @@ mod tests {
         assert_eq!(do_save_project(&mut sh, &[], None, "r3al".into(), "r3al".into(), None).unwrap_err(), "Esa carpeta ya la usa R3AL.");
         assert!(do_save_project(&mut sh, &[], None, "x".into(), "p/R".into(), None).is_err());
         assert!(do_save_project(&mut sh, &[], None, "x".into(), ".PENAPP".into(), None).is_err());
+    }
+    #[test] fn parse_lsof_reads_processes_and_skips_me_and_odd_pids() {
+        let out = "p10\ncnode\nfcwd\nn/Volumes/D/app\nftxt\nn/Volumes/D/app/x\np20\ncme\nfcwd\nn/Volumes/D\np1\nclaunchd\np0\np-1\np30\nczsh\n";
+        assert_eq!(parse_lsof(out, 20), vec![
+            Holder { pid: 10, name: "node".into(), path: Some("/Volumes/D/app".into()) },
+            Holder { pid: 30, name: "zsh".into(), path: None },
+        ]);
     }
     #[test] fn volume_of_takes_the_disk_under_volumes() {
         assert_eq!(volume_of(Path::new("/Volumes/Mi Disco/pruebas/x")), Some(PathBuf::from("/Volumes/Mi Disco")));
