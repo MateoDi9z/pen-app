@@ -4,11 +4,11 @@ use super::git::{linked_worktrees, repair_worktrees};
 use super::fsutil::{MARGIN, free_bytes, unique_name};
 use super::paths::{RepoPaths, guard};
 use super::progress::{Cancel, Phase, Progress, ProgressFn};
-use super::snapshot::{Kind, Snapshot, diff_paths};
-use super::walk::{Excludes, walk};
-use std::{fs, path::Path};
+use super::snapshot::{Kind, Snapshot, diff_paths, kind_of};
+use super::walk::{Excludes, TMP_SUFFIX, WalkOutput, walk};
+use std::{fs, os::unix::fs::FileTypeExt, path::Path};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -79,8 +79,8 @@ fn is_dir(k: Option<&Kind>) -> Option<bool> {
     k.map(|k| matches!(k, Kind::Dir))
 }
 
-/// Devuelve el repo al pendrive; solo al verificar que D == M mueve la copia de la Mac a la papelera.
-/// Cualquier error antes del último paso deja la Mac intacta.
+/// Devuelve el repo al pendrive; solo al verificar que D == M mueve la copia de la Mac a la papelera,
+/// y si después de moverla resulta que cambió, la vuelve a su lugar. Cualquier error deja la Mac intacta.
 pub fn give_back(
     p: &RepoPaths,
     base: &Snapshot,
@@ -158,14 +158,27 @@ pub fn give_back(
     full_fsync(&p.drive)?;
 
     emit(progress, Phase::Verifying);
-    let m2 = walk(&p.mac, ex, cancel)?.snapshot;
     let d2 = walk(&p.drive, ex, cancel)?.snapshot;
-    let diff = diff_paths(&m2, &d2);
+    let m2 = walk(&p.mac, ex, cancel)?;
+    let diff = diff_paths(&m2.snapshot, &d2);
     if !diff.is_empty() {
         return Err(EngineError::VerifyFailed(diff));
     }
 
-    // Antes de liberar la Mac: los worktrees del pendrive tienen que apuntar al .git del pendrive.
+    // Liberar la Mac: primero se mueve M (ya nadie puede escribir por su ruta) y recién ahí se
+    // confirma que la copia movida sigue igual a `m2`; si no, vuelve a su lugar.
+    guard(&p.mac, &p.mac_root)?;
+    let trash = p.mac_root.join(".penapp/trash");
+    fs::create_dir_all(&trash).at(&trash)?;
+    let moved = trash.join(unique_name());
+    emit(progress, Phase::Finishing);
+    fs::rename(&p.mac, &moved).at(&moved)?;
+    let changed = changed_since(&moved, &m2, ex);
+    if !changed.is_empty() {
+        return Err(failed_release(p, &moved, changed));
+    }
+
+    // Los worktrees del pendrive tienen que apuntar al .git del pendrive.
     let mut warnings = Vec::new();
     match linked_worktrees(&p.drive, &d2) {
         Ok(wts) => {
@@ -178,14 +191,58 @@ pub fn give_back(
         }
         Err(err) => warnings.push(format!("No pude leer los worktrees de {}: {err}.", p.drive.display())),
     }
-
-    guard(&p.mac, &p.mac_root)?;
-    let trash = p.mac_root.join(".penapp/trash");
-    fs::create_dir_all(&trash).at(&trash)?;
-    let dst = trash.join(unique_name());
-    fs::rename(&p.mac, &dst).at(&dst)?;
-    emit(progress, Phase::Finishing);
     Ok(ReturnOutcome::Done { warnings })
+}
+
+/// Qué cambió en `moved` respecto del recorrido `w`, sin git (los `.git` de los worktrees todavía
+/// apuntan a la ruta vieja): cada entrada con `kind_of` y cada carpeta con `read_dir` para ver
+/// entradas nuevas. Se ignora solo lo que el recorrido también ignora.
+fn changed_since(moved: &Path, w: &WalkOutput, ex: &Excludes) -> Vec<String> {
+    let at = |k: &str| if k.is_empty() { moved.to_path_buf() } else { moved.join(k) };
+    let mut out: Vec<String> =
+        w.snapshot.iter().filter(|(k, v)| kind_of(&at(k)).ok().as_ref() != Some(*v)).map(|(k, _)| k.clone()).collect();
+    let skip: HashSet<&String> = w.regen_dirs.iter().chain(&w.unverified_dirs).collect();
+    let dirs = std::iter::once("").chain(w.snapshot.iter().filter(|(_, v)| matches!(v, Kind::Dir)).map(|(k, _)| k.as_str()));
+    for rel in dirs {
+        let Ok(entries) = fs::read_dir(at(rel)) else {
+            out.push(if rel.is_empty() { ".".into() } else { rel.into() });
+            continue;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                out.push(if rel.is_empty() { ".".into() } else { rel.into() });
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let key = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            let special = entry.file_type().is_ok_and(|t| t.is_socket() || t.is_fifo() || t.is_block_device() || t.is_char_device());
+            let ignored = special || name.ends_with(TMP_SUFFIX) || ex.files.contains(&name) || skip.contains(&key);
+            if !ignored && !w.snapshot.contains_key(&key) {
+                out.push(key);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// La copia movida no coincide: vuelve a `M` (nunca se borra). Si algo recreó `M` mientras tanto,
+/// eso se aparta a `.penapp/rescate/` (no se limpia solo): devolver después esa copia parcial
+/// borraría del pendrive todo lo que le falta.
+fn failed_release(p: &RepoPaths, moved: &Path, mut diff: Vec<String>) -> EngineError {
+    if fs::symlink_metadata(&p.mac).is_ok() {
+        let rescue = p.mac_root.join(".penapp/rescate").join(unique_name());
+        let aside = rescue.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::rename(&p.mac, &rescue));
+        diff.insert(0, match aside {
+            Ok(()) => format!("algo creó {} mientras se liberaba: quedó en {}", p.mac.display(), rescue.display()),
+            Err(e) => format!("no pude apartar {} ({e})", p.mac.display()),
+        });
+    }
+    if let Err(e) = fs::rename(moved, &p.mac) {
+        diff.insert(0, format!("tu copia completa quedó en {} ({e})", moved.display()));
+    }
+    EngineError::VerifyFailed(diff)
 }
 
 #[cfg(test)]
@@ -397,6 +454,79 @@ mod tests {
         let r = give_back(&e.paths, &base, &Excludes::default(), ConflictPolicy::Stop, &bk, &cb, &Cancel::default());
         assert!(matches!(r, Err(EngineError::VerifyFailed(_))), "{r:?}");
         assert!(e.paths.mac.exists());
+    }
+
+    #[test]
+    fn return_detects_edit_made_right_before_release() {
+        let (e, base) = lent(&[("a.txt", "a"), ("zz.txt", "z")]);
+        write(&e.paths.mac, "a.txt", "editado");
+        let done = AtomicBool::new(false);
+        let cb = |p: &crate::engine::progress::Progress| {
+            if p.phase == Phase::Finishing && !done.swap(true, Ordering::SeqCst) {
+                write(&e.paths.mac, "zz.txt", "editado justo antes de liberar");
+            }
+        };
+        let bk = e.paths.drive_root.join(".penapp/conflictos/t");
+        let r = give_back(&e.paths, &base, &Excludes::default(), ConflictPolicy::Stop, &bk, &cb, &Cancel::default());
+        assert!(matches!(&r, Err(EngineError::VerifyFailed(d)) if d == &vec!["zz.txt".to_string()]), "{r:?}");
+        assert_eq!(fs::read_to_string(e.paths.mac.join("zz.txt")).unwrap(), "editado justo antes de liberar");
+        assert_eq!(fs::read_to_string(e.paths.mac.join("a.txt")).unwrap(), "editado");
+        assert_eq!(fs::read_to_string(e.paths.drive.join("zz.txt")).unwrap(), "z");
+        // reintentar termina bien y lleva la edición
+        assert!(matches!(run(&e, &base, ConflictPolicy::Stop).unwrap(), ReturnOutcome::Done { .. }));
+        assert_eq!(fs::read_to_string(e.paths.drive.join("zz.txt")).unwrap(), "editado justo antes de liberar");
+    }
+
+    #[test]
+    fn return_recheck_catches_new_and_removed_entries_but_ignores_excluded() {
+        let (e, base) = lent(&[("a.txt", "a"), ("d/b.txt", "b")]);
+        write(&e.paths.mac, "node_modules/x.js", "dep");
+        let done = AtomicBool::new(false);
+        let cb = |p: &crate::engine::progress::Progress| {
+            if p.phase == Phase::Finishing && !done.swap(true, Ordering::SeqCst) {
+                write(&e.paths.mac, ".DS_Store", "x");
+                write(&e.paths.mac, "d/.b.txt.penapp-tmp", "x");
+                write(&e.paths.mac, "node_modules/y.js", "dep");
+                write(&e.paths.mac, "d/nuevo.txt", "n");
+                fs::remove_file(e.paths.mac.join("a.txt")).unwrap();
+            }
+        };
+        let bk = e.paths.drive_root.join(".penapp/conflictos/t");
+        let r = give_back(&e.paths, &base, &Excludes::default(), ConflictPolicy::Stop, &bk, &cb, &Cancel::default());
+        assert!(matches!(&r, Err(EngineError::VerifyFailed(d)) if d == &vec!["a.txt".to_string(), "d/nuevo.txt".to_string()]), "{r:?}");
+        assert!(e.paths.mac.join("d/nuevo.txt").exists() && e.paths.mac.join("node_modules/y.js").exists());
+    }
+
+    #[test]
+    fn failed_release_with_recreated_mac_restores_full_copy_and_keeps_both() {
+        let (e, _base) = lent(&[("a.txt", "a")]);
+        let moved = e.paths.mac_root.join(".penapp/trash/x");
+        fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        fs::rename(&e.paths.mac, &moved).unwrap();
+        write(&e.paths.mac, "target/debug/out", "recreado");
+        let err = failed_release(&e.paths, &moved, vec!["a.txt".into()]);
+        let EngineError::VerifyFailed(d) = err else { panic!("{err:?}") };
+        assert_eq!(fs::read_to_string(e.paths.mac.join("a.txt")).unwrap(), "a");
+        assert!(!moved.exists());
+        let rescued: Vec<_> = fs::read_dir(e.paths.mac_root.join(".penapp/rescate")).unwrap().map(|x| x.unwrap().path()).collect();
+        assert_eq!(rescued.len(), 1);
+        assert_eq!(fs::read_to_string(rescued[0].join("target/debug/out")).unwrap(), "recreado");
+        assert!(d.iter().any(|x| x.contains(&rescued[0].display().to_string())), "{d:?}");
+    }
+
+    #[test]
+    fn bring_then_return_with_worktree_has_no_conflicts() {
+        let e = env("p", "r");
+        repo_with_worktree(&e.paths.drive);
+        write(&e.paths.drive, ".worktrees/wt/notas.txt", "n");
+        let out = bring(&e.paths, &Excludes::default(), &noop_progress(), &Cancel::default()).unwrap();
+        write(&e.paths.mac, ".worktrees/wt/notas.txt", "editado en la Mac");
+        let r = run(&e, &out.snapshot, ConflictPolicy::Stop).unwrap();
+        assert!(matches!(&r, ReturnOutcome::Done { warnings } if warnings.is_empty()), "{r:?}");
+        let wt = e.paths.drive.join(".worktrees/wt");
+        assert!(git_out(&wt, &["status", "--porcelain"]).contains("notas.txt"));
+        let common = git_out(&wt, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+        assert_eq!(fs::canonicalize(common).unwrap(), fs::canonicalize(e.paths.drive.join(".git")).unwrap());
     }
 
     #[test]
