@@ -216,7 +216,8 @@ pub enum SetupStatus {
     Queued,
     Running { step: usize, total: usize, cmd: String },
     Done,
-    Failed { message: String },
+    /// `step`: el paso que falló (1..=total); 0 si falló antes de empezar.
+    Failed { message: String, step: usize, total: usize },
 }
 
 type Runs = Vec<(PathBuf, String)>;
@@ -270,7 +271,7 @@ impl Inner {
             st.running = None;
             let status = match result {
                 Ok(()) => SetupStatus::Done,
-                Err(message) => SetupStatus::Failed { message },
+                Err((step, message)) => SetupStatus::Failed { message, step, total: runs.len() },
             };
             self.set_status(&mut st, &repo, status);
             if st.queue.iter().any(|(r, _)| *r == repo) {
@@ -279,18 +280,19 @@ impl Inner {
         }
     }
 
-    fn run_job(&self, repo: &RepoKey, runs: &Runs, cancel: &Cancel) -> std::result::Result<(), String> {
+    /// El error lleva el paso en que se cortó (0 si antes de empezar).
+    fn run_job(&self, repo: &RepoKey, runs: &Runs, cancel: &Cancel) -> std::result::Result<(), (usize, String)> {
         let log_path = join_rel(&join_rel(&self.logs_dir, &repo.project), &repo.repo).join("setup.log");
         let mut log = log_path
             .parent()
             .map(std::fs::create_dir_all)
             .transpose()
             .and_then(|_| File::create(&log_path))
-            .map_err(|e| format!("No pude crear el log: {e}"))?;
+            .map_err(|e| (0, format!("No pude crear el log: {e}")))?;
         let total = runs.len();
         for (i, (cwd, cmd)) in runs.iter().enumerate() {
             if cancel.is_cancelled() {
-                return Err("Cancelado".into());
+                return Err((i, "Cancelado".into()));
             }
             {
                 let mut st = self.lock();
@@ -323,7 +325,7 @@ impl Inner {
                 cancel,
             );
             flush(&mut buf);
-            r?;
+            r.map_err(|e| (i + 1, e))?;
         }
         Ok(())
     }
@@ -516,7 +518,7 @@ mod tests {
         assert_eq!(st[0], SetupStatus::Queued);
         assert_eq!(st[1], SetupStatus::Running { step: 1, total: 3, cmd: "echo 1".into() });
         assert_eq!(st[2], SetupStatus::Running { step: 2, total: 3, cmd: "exit 1".into() });
-        assert!(matches!(st[3], SetupStatus::Failed { .. }));
+        assert!(matches!(st[3], SetupStatus::Failed { step: 2, total: 3, .. }), "{:?}", st[3]);
         let log = fs::read_to_string(t.path().join("logs/p/r/setup.log")).unwrap();
         assert!(log.lines().any(|l| l == "1"));
         assert!(!log.lines().any(|l| l == "3"));
@@ -531,6 +533,6 @@ mod tests {
         wait_for(&q, |s| matches!(s, SetupStatus::Running { .. }), 5);
         q.cancel(&key());
         let s = wait_for(&q, |s| matches!(s, SetupStatus::Failed { .. }), 5);
-        assert_eq!(s, SetupStatus::Failed { message: "Cancelado".into() });
+        assert_eq!(s, SetupStatus::Failed { message: "Cancelado".into(), step: 1, total: 1 });
     }
 }

@@ -62,9 +62,11 @@
   }
 
   type Act = { text: string; action: () => void }
+  /** Pasos de preparación: `step` es el que corre (o el que falló), desde 1. */
+  type Prep = { step: number; total: number; failed: boolean; label: string }
   const fail = (e: unknown) => store.notices.push(String(e))
 
-  function status(r: RepoView): { text: string; title?: string; action?: () => void; extra?: Act } {
+  function status(r: RepoView): { text: string; title?: string; action?: () => void; extra?: Act; prep?: Prep } {
     const key = keyOf({ project: project.id, repo: r.path })
     const cur = store.current
     if (cur && keyOf(cur.repo) === key) {
@@ -88,7 +90,10 @@
     if (side === 'mac') {
       const s = r.setup
       const cancel = { text: 'cancelar', action: () => cancelSetup(project.id, r.path).catch(fail) }
-      if (s.type === 'running') return { text: `preparando ${s.step}/${s.total} · ${s.cmd}`, extra: cancel }
+      if (s.type === 'running') {
+        const label = `Preparando, paso ${s.step} de ${s.total}: ${s.cmd}`
+        return { text: '', extra: cancel, prep: { step: s.step, total: s.total, failed: false, label } }
+      }
       if (s.type === 'queued') return { text: 'preparación en cola', extra: cancel }
       if (s.type === 'failed')
         return {
@@ -96,6 +101,7 @@
           title: s.message,
           action: () => (store.dialog = { kind: 'log', project: project.id, repo: r.path }),
           extra: { text: 'reintentar', action: () => retrySetup(project.id, r.path).catch(fail) },
+          prep: { step: s.step, total: s.total, failed: true, label: s.step ? `Falló el paso ${s.step} de ${s.total}` : 'Falló antes de empezar' },
         }
       return { text: 'listo' }
     }
@@ -143,8 +149,16 @@
             aria-label="Abrir {label(r)} en Warp"
             onclick={() => openIn(project.id, r.path, side === 'mac', false).catch(fail)}>&gt;_</button>
         {/if}
+        {#if st.prep}
+          <span class="prep" class:bad={st.prep.failed} role="img" aria-label={st.prep.label} title={st.prep.label}>
+            {#if !st.prep.failed}<span class="spin"></span>{/if}
+            {#each Array(st.prep.total).fill(0) as _, i (i)}
+              <span class="dot" class:done={i < st.prep.step - 1} class:cur={i === st.prep.step - 1}></span>
+            {/each}
+          </span>
+        {/if}
         {#if st.action}
-          <button class="link" title={st.title} onclick={st.action}>{st.text}</button>
+          <button class="link" class:bad={st.prep?.failed} title={st.title} onclick={st.action}>{st.text}</button>
         {:else}
           <span class="muted status" title={st.title}>{st.text}</span>
         {/if}
@@ -182,6 +196,15 @@
   .extra, .term { flex: none; }
   .term { font-family: ui-monospace, monospace; display: inline-flex; align-items: center; }
   .muted { color: var(--muted); }
+  .prep { display: inline-flex; align-items: center; gap: 3px; flex: none; }
+  .spin { width: 10px; height: 10px; margin-right: 3px; border-radius: 50%; border: 1.5px solid var(--border); border-top-color: var(--accent); animation: spin 0.8s linear infinite; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; border: 1px solid var(--muted); }
+  .dot.done { background: var(--ok); border-color: var(--ok); }
+  .dot.cur { background: var(--accent); border-color: var(--accent); }
+  .bad .dot.cur { background: var(--danger); border-color: var(--danger); }
+  .link.bad { color: var(--danger); }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
   .pill { flex: none; padding: 0 8px; border-radius: 999px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
   img, .logo { width: 24px; height: 24px; border-radius: 6px; flex: none; object-fit: cover; }
   .logo { display: grid; place-items: center; color: #fff; font-size: 11px; font-weight: 600; }

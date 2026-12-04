@@ -10,7 +10,7 @@ export type SetupStatus =
   | { type: 'queued' }
   | { type: 'running'; step: number; total: number; cmd: string }
   | { type: 'done' }
-  | { type: 'failed'; message: string }
+  | { type: 'failed'; message: string; step: number; total: number }
 export type RepoKey = { project: string; repo: string }
 export type JobKind = 'bring' | 'clean' | { return: { use_mac: boolean } }
 export type JobInfo = { id: number; kind: JobKind; repo: RepoKey }
