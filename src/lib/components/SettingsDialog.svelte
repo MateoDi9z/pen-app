@@ -1,8 +1,15 @@
 <script lang="ts">
-  import { open } from '@tauri-apps/plugin-dialog'
+  import { ask, open } from '@tauri-apps/plugin-dialog'
   import { saveSettings } from '../api'
   import { refresh, store } from '../store.svelte'
   import Modal from './Modal.svelte'
+
+  // Copia de `Excludes::default()` (src-tauri/src/engine/walk.rs): cualquier otro nombre se confirma.
+  const DEFAULT_DIRS = [
+    'node_modules', 'target', '.venv', 'venv', '__pycache__', '.pytest_cache',
+    '.mypy_cache', '.next', '.nuxt', '.svelte-kit', '.turbo', '.parcel-cache', '.vite',
+  ]
+  const DEFAULT_FILES = ['.DS_Store']
 
   const v = store.view!
   let macRoot = $state(v.mac_root)
@@ -19,9 +26,24 @@
     return typeof p === 'string' ? p : null
   }
 
+  /** Pide confirmación si hay nombres fuera de la lista de fábrica: se borran del pendrive o se pierden. */
+  async function confirmExcludes(ex: { dirs: string[]; files: string[] }) {
+    const newDirs = ex.dirs.filter((d) => !DEFAULT_DIRS.includes(d))
+    const newFiles = ex.files.filter((f) => !DEFAULT_FILES.includes(f))
+    if (!newDirs.length && !newFiles.length) return true
+    const parts = []
+    if (newDirs.length)
+      parts.push(`Carpetas: ${newDirs.join(', ')}. No viajan a la Mac y al traer se borran del pendrive con todo su contenido (salvo que git versione algo adentro).`)
+    if (newFiles.length)
+      parts.push(`Archivos: ${newFiles.join(', ')}. No viajan: lo que cambies en la Mac se pierde al devolver.`)
+    return ask(parts.join('\n\n'), { title: 'Exclusiones fuera de las de fábrica', kind: 'warning', okLabel: 'Guardar igual', cancelLabel: 'Revisar' })
+  }
+
   async function save() {
     try {
-      await saveSettings(macRoot.trim(), driveName.trim(), driveRoot.trim(), { dirs: lines(dirs), files: lines(files) })
+      const ex = { dirs: lines(dirs), files: lines(files) }
+      if (!(await confirmExcludes(ex))) return
+      await saveSettings(macRoot.trim(), driveName.trim(), driveRoot.trim(), ex)
       close()
       refresh()
     } catch (e) {
@@ -40,10 +62,10 @@
   <label>Carpeta de proyectos en el pendrive
     <span class="field"><input type="text" bind:value={driveRoot} /><button onclick={async () => (driveRoot = (await pick(driveRoot)) ?? driveRoot)}>Elegir…</button></span>
   </label>
-  <label>No copiar estas carpetas (una por línea)
+  <label>Carpetas regenerables (no viajan y al traer se borran del pendrive), una por línea
     <textarea rows="4" bind:value={dirs}></textarea>
   </label>
-  <label>No copiar estos archivos (una por línea)
+  <label>Archivos que nunca viajan (se pierden al devolver), uno por línea
     <textarea rows="3" bind:value={files}></textarea>
   </label>
   {#if error}<p class="err">{error}</p>{/if}
