@@ -21,8 +21,8 @@
     "vite": "^8.4.0"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.13.0",
-    "@tauri-apps/plugin-dialog": "~2",
-    "@tauri-apps/plugin-notification": "~2"
+    "@tauri-apps/api": "~2.11.0",
+    "@tauri-apps/plugin-dialog": "~2.7.0",
+    "@tauri-apps/plugin-notification": "~2.4.0"
   }
 }

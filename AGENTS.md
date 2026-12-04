@@ -16,7 +16,8 @@ en el mismo cambio.
 
 ## Estado
 
-Diseño aprobado (`docs/DESIGN.md`), código sin empezar.
+v1 implementada (rama `feat/v1`): motor, cola de transferencias, preparación, detección del
+pendrive y UI. Falta la prueba manual con la app abierta (desenchufar a mitad, conflictos reales).
 
 ## Stack
 
@@ -24,13 +25,18 @@ Diseño aprobado (`docs/DESIGN.md`), código sin empezar.
 - Package manager del frontend: **bun**. Tareas: **just** (`just --list`).
 - Solo macOS (Apple Silicon).
 
-## Mapa del repo (previsto)
+## Mapa del repo
 
 | Ruta | Qué hay |
 |---|---|
-| `src-tauri/src/engine/` | Motor de copia/sync: recorrer, fotos, traer, devolver, guardas. **Sin dependencias de Tauri.** |
-| `src-tauri/src/` (resto) | Comandos de Tauri, config/estado, preparación (install/build), watcher del pendrive, git |
-| `src/` | UI en Svelte |
+| `src-tauri/src/engine/` | Motor, **sin dependencias de Tauri**: `walk` (fotos), `bring` (traer), `give_back` (plan a 3 vías + devolver), `copy` (escrituras atómicas), `clean` (borrados con guarda), `git` (worktrees), `paths` (guardas) |
+| `src-tauri/src/config.rs`, `state.rs` | `config.json`, `state.json`, fotos en disco, `decide`/`reconcile` |
+| `src-tauri/src/library.rs` | Escaneo de repos y sugerencia de pasos por lockfile |
+| `src-tauri/src/setup.rs` | PATH del shell, pasos de preparación, cola de preparación |
+| `src-tauri/src/worker.rs` | Cola de transferencias (traer/devolver/limpiar), un job a la vez |
+| `src-tauri/src/commands.rs`, `drive.rs`, `events.rs`, `lib.rs` | Comandos de Tauri, watcher de `/Volumes`, eventos `"penapp"`, arranque |
+| `src-tauri/examples/medir.rs` | Mide traer/limpiar/devolver sobre carpetas de prueba (`just medir …`) |
+| `src/` | UI en Svelte 5: `lib/api.ts` (comandos tipados), `lib/store.svelte.ts` (estado y eventos), `lib/components/` |
 | `docs/DESIGN.md` | Diseño v1 |
 
 ## Reglas que no se negocian
@@ -62,7 +68,13 @@ just dev      # app en desarrollo (bun tauri dev)
 just test     # tests del motor (cargo test)
 just check    # clippy -D warnings + svelte-check
 just build    # app empaquetada (bun tauri build)
+just medir <pendrive> <mac> <proyecto> <repo>   # tiempos reales, SOLO con carpetas de prueba
 ```
+
+## Versiones
+
+Los paquetes npm `@tauri-apps/*` tienen que coincidir en major.minor con los crates de Rust
+(`tauri build` falla si no). Al actualizar uno, actualizar el otro.
 
 ## Git
 

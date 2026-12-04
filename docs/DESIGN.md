@@ -1,6 +1,6 @@
 # PENAPP — diseño v1
 
-> Estado: **aprobado** · 2026-12-03
+> Estado: **aprobado** · 2026-12-03 · v1 implementada (rama `feat/v1`)
 
 ## 1. Qué es y por qué
 
@@ -71,6 +71,17 @@ traer/devolver un repo, varios o todos.
   (`<worktree>/.git` y `<repo>/.git/worktrees/<n>/gitdir`); las de `Lemipay/app` ya están rotas
   (apuntan a `~/Faculty/...`).
 - Ya existe `~/Projects/Lemipay/infra` en la Mac, además de la copia en el pendrive.
+
+**Medido con la v1** (motor en release, `just medir`, carpetas de prueba en el mismo pendrive):
+
+| Repo | Traer | Limpiar pendrive | Devolver con cambios |
+|---|---|---|---|
+| `Lemipay/docs` (404 entradas, 1 MB) | 0,10 s | — | 0,09 s |
+| `R3AL/web/backend` (2915 entradas, 57 MB sin `node_modules`) | 1,08 s | 17,2 s (en segundo plano) | 0,31 s |
+
+Para comparar: copiar ese backend con `node_modules` (1,3 GB) con `cp -Rp` tardó 77 min.
+En reposo (binario release de 10 MB, app abierta sin actividad): 0,0 % de CPU en `top`, ~27 MB de
+memoria propia (sin contar el proceso de WebKit).
 
 ## 6. Enfoques considerados
 
@@ -280,7 +291,8 @@ archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de
 - Después de cada movida, en el destino: `git -C <repo> worktree repair <ruta de cada worktree>`,
   que arregla los dos sentidos del enlace. Se hace **antes** de dar el repo por listo: hasta ese
   momento el `.git` del worktree copiado apunta al repo del pendrive y git operaría sobre el otro
-  lado.
+  lado. Si `repair` falla, la movida no se deshace (ya está verificada): queda un aviso para correr
+  `git worktree repair` a mano.
 - No se cambia la config de git del usuario (nada de `worktree.useRelativePaths`).
 - Worktrees que viven fuera del repo no se gestionan (se avisa si `git worktree list` los muestra).
 
@@ -373,11 +385,13 @@ archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de
 En `~/Library/Application Support/<identifier>/`:
 - `config.json`: ajustes, discos, proyectos, repos y overrides de preparación.
 - `state.json`: estado de cada repo.
-- `snapshots/<proyecto>/<repo>.json`: fotos.
+- `snapshots/<proyecto>/<repo>/snapshot.json`: fotos (el repo puede ser una ruta anidada o `.`).
 - `logos/`, `logs/`.
 
-Toda escritura es atómica (archivo temporal + rename). Cambiar `mac_root` o `drive.root` solo se
-permite si no hay repos `EnMac`.
+Toda escritura es atómica (archivo temporal + rename). Los ajustes (`mac_root`, `drive.root` **y las
+exclusiones**) solo se cambian si no hay repos `EnMac` ni traslados en cola: agregar una exclusión
+con un repo prestado haría que devolver borre esa carpeta del pendrive. Un `config.json` o
+`state.json` dañado nunca se pisa: se aparta como `*.corrupto-<fecha>` y se avisa.
 
 ## 21. Pruebas
 

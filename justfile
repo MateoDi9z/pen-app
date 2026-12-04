@@ -10,3 +10,7 @@ check:
 
 build:
     bun tauri build
+
+# tiempos reales de traer/limpiar/devolver (SOLO carpetas de prueba, nunca pen-proyects ni ~/Projects)
+medir drive mac project repo:
+    cargo run --release --manifest-path src-tauri/Cargo.toml --example medir -- {{drive}} {{mac}} {{project}} {{repo}}
