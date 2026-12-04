@@ -99,5 +99,8 @@ export const reposSize = (project: string, repos: string[], mac: boolean) =>
 export const openIn = (project: string, repo: string, mac: boolean, finder: boolean) =>
   invoke<void>('open_in', { project, repo, mac, finder })
 
+export const cloneRepo = (id: string, url: string, mac: boolean) =>
+  invoke<string>('clone_repo', { id, url, mac })
+
 export const onEvent = (fn: (e: Event) => void): Promise<UnlistenFn> =>
   listen<Event>('penapp', (e) => fn(e.payload))

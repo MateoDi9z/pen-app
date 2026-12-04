@@ -8,7 +8,7 @@ use crate::engine::{
 };
 use crate::events::{Event, JobInfo, JobKind, RepoKey, Sink};
 use crate::library::{scan_repos, suggest_steps as suggest};
-use crate::setup::{SetupQueue, SetupStatus, expand_steps};
+use crate::setup::{SetupQueue, SetupStatus, expand_steps, resolve_shell_path};
 use crate::state::{Location, RepoState, delete_repo_data, reconcile, repo_key, save_snapshot};
 use crate::worker::{Shared, Worker};
 use serde::Serialize;
@@ -730,6 +730,44 @@ pub async fn open_in(core: Cx<'_>, project: String, repo: String, mac: bool, fin
     .await
 }
 
+/// Carpeta que `git clone` crearía para `url` (`…/repo.git` → `repo`).
+fn clone_dir_name(url: &str) -> Option<&str> {
+    let tail = url.trim().trim_end_matches('/').rsplit(['/', ':']).next()?;
+    let name = tail.strip_suffix(".git").unwrap_or(tail);
+    (!name.is_empty() && name != "." && name != "..").then_some(name)
+}
+
+#[tauri::command]
+/// Clona `url` adentro de la carpeta del proyecto, en la Mac o en el pendrive. Devuelve la ruta del repo.
+pub async fn clone_repo(core: Cx<'_>, id: String, url: String, mac: bool) -> Result<String, String> {
+    blocking(core, move |c| {
+        let name = clone_dir_name(&url).ok_or("Esa URL no parece de un repo de git.")?.to_string();
+        let i = scan_inputs(&lock(&c.shared), &id)?;
+        if !mac && !i.drive_ok {
+            return Err("Conectá el pendrive para clonar ahí.".into());
+        }
+        let dir = if mac { i.mac_dir } else { i.drive_dir };
+        let dest = dir.join(&name);
+        guard(&dest, &dir).map_err(s)?;
+        if dest.exists() {
+            return Err(format!("Ya existe {}.", dest.display()));
+        }
+        let out = std::process::Command::new("git")
+            .args(["clone", "--", url.trim()])
+            .arg(&dest)
+            .env("PATH", resolve_shell_path())
+            .env("GIT_TERMINAL_PROMPT", "0") // sin terminal: que falle en vez de quedarse esperando una contraseña
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("No pude correr git: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("Falló git clone: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(name)
+    })
+    .await
+}
+
 /// `/Volumes/<disco>` que contiene `root`; `None` si no está en un disco externo.
 fn volume_of(root: &Path) -> Option<PathBuf> {
     let mut c = root.components();
@@ -1171,5 +1209,16 @@ mod tests {
         assert!(do_save_project(&mut sh, &[job("p")], Some("p".into()), "P".into(), "Otro".into(), None).is_err());
         // un traslado de otro proyecto no bloquea
         do_set_repos(&mut sh, &[job("otro")], "p", vec![]).unwrap();
+    }
+
+    #[test]
+    fn clone_dir_name_like_git() {
+        assert_eq!(clone_dir_name("https://github.com/u/repo.git"), Some("repo"));
+        assert_eq!(clone_dir_name(" https://github.com/u/repo/ "), Some("repo"));
+        assert_eq!(clone_dir_name("git@github.com:u/repo.git"), Some("repo"));
+        assert_eq!(clone_dir_name("git@host:repo"), Some("repo"));
+        assert_eq!(clone_dir_name("https://github.com/u/.."), None);
+        assert_eq!(clone_dir_name("https://github.com/u/.git"), None);
+        assert_eq!(clone_dir_name(""), None);
     }
 }

@@ -83,6 +83,7 @@ pub fn run() {
             commands::cancel_setup,
             commands::read_log,
             commands::open_in,
+            commands::clone_repo,
             commands::repos_size,
             commands::eject_drive,
             commands::drive_holders,
