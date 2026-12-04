@@ -41,7 +41,7 @@
     if (r) {
       dir = r
       error = ''
-    } else error = `La carpeta tiene que estar dentro de ${view.drive.root} o de ${view.mac_root}.`
+    } else error = `Elegiste ${p}: tiene que ser una carpeta adentro de ${view.drive.root} o de ${view.mac_root} — una subcarpeta, no la raíz misma.`
   }
 
   async function pickLogo() {
