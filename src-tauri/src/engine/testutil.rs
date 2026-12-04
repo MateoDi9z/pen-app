@@ -11,7 +11,9 @@ pub fn write(root: &Path, rel: &str, content: &str) {
 
 pub fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
-        .args(["-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t"])
+        // sin mantenimiento automático: un git nuevo lo lanza en segundo plano tras cada commit y
+        // crea y borra archivos en `.git` mientras el test copia el repo
+        .args(["-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .current_dir(dir)
         .output()
