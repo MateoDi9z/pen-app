@@ -1,4 +1,4 @@
-import { getVersion } from '@tauri-apps/api/app'
+import { ask } from '@tauri-apps/plugin-dialog'
 import * as api from './api'
 import { isPermissionGranted, requestPermission, sendNotification } from '@tauri-apps/plugin-notification'
 import type { Event, JobInfo, JobResult, Progress, RepoKey, View } from './api'
@@ -37,6 +37,7 @@ export const store = $state({
   notifGranted: null as boolean | null,
   /** versión publicada más nueva que la instalada, si hay */
   update: null as string | null,
+  updating: false,
 })
 
 let sample: { jobId: number; bytes: number; t: number } | null = null
@@ -179,24 +180,21 @@ export async function start() {
   checkUpdate()
 }
 
-/** ¿`a` (X.Y.Z) es más nueva que `b`? */
-export function newer(a: string, b: string) {
-  const x = a.split('.').map(Number), y = b.split('.').map(Number)
-  for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0)
-  return false
-}
-
-/** Una sola consulta al abrir la app: nada de chequeos periódicos. */
+/** Una sola consulta al abrir la app: nada de chequeos periódicos. Sin internet no hay aviso. */
 async function checkUpdate() {
   if (import.meta.env.DEV) return
+  store.update = await api.checkUpdate().catch(() => null)
+}
+
+/** Pregunta y, si dice que sí, instala `store.update`: la app se cierra y abre la nueva. */
+export async function installUpdate() {
+  if (!(await ask(`Se baja PENAPP v${store.update}, se reemplaza esta versión y se vuelve a abrir.`, { title: 'Actualizar', okLabel: 'Actualizar', cancelLabel: 'Ahora no' }))) return
+  store.updating = true
   try {
-    const [cur, r] = await Promise.all([
-      getVersion(),
-      fetch('https://api.github.com/repos/MateoDi9z/pen-app/releases/latest').then((r) => (r.ok ? r.json() : null)),
-    ])
-    const latest = typeof r?.tag_name === 'string' ? r.tag_name.replace(/^v/, '') : null
-    if (latest && /^\d+\.\d+\.\d+$/.test(latest) && newer(latest, cur)) store.update = latest
-  } catch {
-    // sin internet no hay aviso de actualización
+    await api.updateApp()
+  } catch (e) {
+    store.notices.push(String(e))
+  } finally {
+    store.updating = false
   }
 }

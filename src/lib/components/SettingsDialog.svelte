@@ -1,7 +1,8 @@
 <script lang="ts">
   import { ask, open } from '@tauri-apps/plugin-dialog'
-  import { saveSettings } from '../api'
-  import { refresh, store } from '../store.svelte'
+  import { getVersion } from '@tauri-apps/api/app'
+  import { checkUpdate, saveSettings } from '../api'
+  import { installUpdate, refresh, store } from '../store.svelte'
   import Modal from './Modal.svelte'
 
   // Copia de `Excludes::default()` (src-tauri/src/engine/walk.rs): cualquier otro nombre se confirma.
@@ -19,6 +20,22 @@
   let dirs = $state(v.excludes.dirs.join('\n'))
   let files = $state(v.excludes.files.join('\n'))
   let error = $state('')
+  let version = $state('')
+  getVersion().then((v) => (version = v))
+  let checking = $state(false)
+  let upMsg = $state('')
+
+  async function check() {
+    checking = true
+    try {
+      store.update = await checkUpdate()
+      upMsg = store.update ? '' : 'Ya tenés la última versión.'
+    } catch (e) {
+      upMsg = String(e)
+    } finally {
+      checking = false
+    }
+  }
   // la bienvenida no se cierra sin guardar: sin carpetas la app no sirve
   const close = () => { if (!welcome) store.dialog = null }
   const lines = (s: string) => s.split('\n').map((l) => l.trim()).filter(Boolean)
@@ -82,6 +99,18 @@
   <label>Archivos que nunca viajan (se pierden al devolver), uno por línea
     <textarea rows="3" bind:value={files}></textarea>
   </label>
+  {#if !welcome}
+    <div class="field">
+      <span class="muted grow">PENAPP v{version}{upMsg ? ` · ${upMsg}` : ''}</span>
+      {#if store.update}
+        <button class="primary" disabled={store.updating} onclick={installUpdate}>
+          {store.updating ? 'Actualizando…' : `Actualizar a v${store.update}`}
+        </button>
+      {:else}
+        <button disabled={checking} onclick={check}>{checking ? 'Buscando…' : 'Buscar actualizaciones'}</button>
+      {/if}
+    </div>
+  {/if}
   {#if error}<p class="err">{error}</p>{/if}
   {#snippet footer()}
     {#if !welcome}<button onclick={close}>Cancelar</button>{/if}
@@ -92,6 +121,8 @@
 <style>
   label { display: flex; flex-direction: column; gap: 4px; }
   .field { display: flex; gap: 8px; }
+  .field { align-items: center; }
   .field input { flex: 1; }
+  .grow { flex: 1; }
   .muted { color: var(--muted); margin: 0; }
 </style>

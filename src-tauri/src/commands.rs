@@ -901,6 +901,35 @@ pub async fn force_eject(core: Cx<'_>, pids: Vec<i32>) -> Result<(), String> {
 /// Último release publicado (lo arma `.github/workflows/release.yml`).
 const LATEST_APP: &str = "https://github.com/MateoDi9z/pen-app/releases/latest/download/PENAPP-aarch64.app.tar.gz";
 
+/// Página del último release: GitHub redirige a `…/releases/tag/vX.Y.Z` (sin el límite de la API).
+const LATEST_TAG: &str = "https://github.com/MateoDi9z/pen-app/releases/latest";
+
+/// `X.Y.Z` de una URL `…/tag/vX.Y.Z`.
+fn tag_version(url: &str) -> Option<[u64; 3]> {
+    let mut it = url.trim().rsplit_once("/tag/v")?.1.split('.').map(|n| n.parse::<u64>().ok());
+    let v = [it.next()??, it.next()??, it.next()??];
+    it.next().is_none().then_some(v)
+}
+
+#[tauri::command]
+/// La versión publicada si es más nueva que la instalada; `None` si ya está la última.
+pub async fn check_update(app: tauri::AppHandle, core: Cx<'_>) -> Result<Option<String>, String> {
+    let v = &app.package_info().version;
+    let cur = [v.major, v.minor, v.patch];
+    blocking(core, move |_| {
+        let out = std::process::Command::new("/usr/bin/curl")
+            .args(["-fsS", "--max-time", "15", "-o", "/dev/null", "-w", "%{redirect_url}", LATEST_TAG])
+            .output()
+            .map_err(s)?;
+        if !out.status.success() {
+            return Err("No pude consultar GitHub. ¿Hay internet?".into());
+        }
+        let latest = tag_version(&String::from_utf8_lossy(&out.stdout)).ok_or("No encuentro la última versión publicada.")?;
+        Ok((latest > cur).then(|| latest.map(|n| n.to_string()).join(".")))
+    })
+    .await
+}
+
 /// La `.app` que está corriendo; `None` en desarrollo (`just dev` no corre desde un bundle).
 fn running_bundle(exe: &Path) -> Option<PathBuf> {
     exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf)
@@ -1235,5 +1264,15 @@ mod tests {
         assert_eq!(clone_dir_name("https://github.com/u/.."), None);
         assert_eq!(clone_dir_name("https://github.com/u/.git"), None);
         assert_eq!(clone_dir_name(""), None);
+    }
+
+    #[test]
+    fn tag_version_from_redirect() {
+        assert_eq!(tag_version("https://github.com/o/r/releases/tag/v0.12.3\n"), Some([0, 12, 3]));
+        assert_eq!(tag_version("https://github.com/o/r/releases/tag/v1.2"), None);
+        assert_eq!(tag_version("https://github.com/o/r/releases/tag/v1.2.3-beta"), None);
+        assert_eq!(tag_version("https://github.com/o/r/releases"), None);
+        assert_eq!(tag_version(""), None);
+        assert!(tag_version("…/tag/v0.10.0").unwrap() > [0, 9, 9]); // por número, no por texto
     }
 }

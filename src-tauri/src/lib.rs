@@ -90,6 +90,7 @@ pub fn run() {
             commands::drive_holders,
             commands::force_eject,
             commands::update_app,
+            commands::check_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

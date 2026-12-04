@@ -404,8 +404,10 @@ archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de
 
 - Sin `config.json` (primera vez), la app abre Ajustes como bienvenida y no deja cerrarla sin
   guardar: la carpeta de la Mac y la del disco externo (el nombre del disco sale del volumen).
-- Al abrir, una sola consulta a la API de GitHub por el último release. Si es más nuevo aparece
-  **Actualizar a vX.Y.Z**: baja `PENAPP-aarch64.app.tar.gz` al lado de la app instalada, la
+- Al abrir, una sola consulta a GitHub por el último release (desde Rust con `curl`: la versión
+  sale de la redirección de `/releases/latest`, sin el límite de la API). En Ajustes, **Buscar
+  actualizaciones** hace la misma consulta a pedido y dice si ya está la última o por qué falló.
+  Si hay una más nueva aparece **Actualizar a vX.Y.Z** (en el encabezado y en Ajustes): baja `PENAPP-aarch64.app.tar.gz` al lado de la app instalada, la
   reemplaza con dos renames (si falla, vuelve la anterior) y abre la nueva. Se niega con traslados
   o preparaciones en curso, y en desarrollo.
 
