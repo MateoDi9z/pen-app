@@ -1,9 +1,14 @@
 name: Release
 
-# Se publica una versión al pushear un tag: git tag v0.2.0 && git push origin v0.2.0
+# Desde GitHub: Actions → Release → Run workflow → versión (ej. 0.2.0).
+# Crea el tag v<versión> sobre el commit elegido, compila la app y publica el release con las
+# notas que genera GitHub y el comando para instalar.
 on:
-  push:
-    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Versión (sin la v), ej. 0.2.0'
+        required: true
 
 permissions:
   contents: write
@@ -12,8 +17,14 @@ jobs:
   release:
     name: Build y release (macOS, Apple Silicon)
     runs-on: macos-latest
+    env:
+      TAG: v${{ inputs.version }}
     steps:
       - uses: actions/checkout@v4
+      - name: Validar la versión
+        run: |
+          echo "${{ inputs.version }}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "Versión inválida: usá X.Y.Z"; exit 1; }
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then echo "El tag $TAG ya existe"; exit 1; fi
       - uses: oven-sh/setup-bun@v2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -22,7 +33,7 @@ jobs:
       - name: Dependencias del frontend
         run: bun install --frozen-lockfile
       - name: Build de la app
-        run: bun tauri build --bundles app
+        run: bun tauri build --bundles app --config '{"version":"${{ inputs.version }}"}'
       - name: Empaquetar
         run: tar -czf PENAPP-aarch64.app.tar.gz -C src-tauri/target/release/bundle/macos PENAPP.app
       - name: Publicar el release
@@ -39,7 +50,7 @@ jobs:
           Mac con Apple Silicon. Deja `PENAPP.app` en `/Applications`.
 
           NOTES
-          gh release create "${{ github.ref_name }}" \
-            --title "PENAPP ${{ github.ref_name }}" \
+          gh release create "$TAG" --target "${{ github.sha }}" \
+            --title "PENAPP $TAG" \
             --generate-notes --notes-file notes.md \
             PENAPP-aarch64.app.tar.gz scripts/install.sh
