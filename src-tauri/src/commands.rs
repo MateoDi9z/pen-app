@@ -192,7 +192,7 @@ fn check_excludes(ex: &Excludes) -> Result<(), String> {
 }
 
 /// Componentes de rutas relativas unidas, sin vacíos ni `.`, en minúsculas: APFS y exFAT no
-/// distinguen mayúsculas, así que `r3al` y `R3AL` son la misma carpeta.
+/// distinguen mayúsculas, así que `nova` y `Nova` son la misma carpeta.
 fn comps(parts: &[&str]) -> Vec<String> {
     parts.iter().flat_map(|p| p.split('/')).filter(|c| !c.is_empty() && *c != ".").map(str::to_lowercase).collect()
 }
@@ -1015,9 +1015,9 @@ mod tests {
         assert!(do_save_project(&mut sh, &[], Some("p".into()), "P".into(), "Pa/P".into(), None).is_err());
         do_save_project(&mut sh, &[], Some("p".into()), "Otro nombre".into(), "P".into(), None).unwrap();
         assert_eq!(sh.config.projects.len(), 2);
-        // APFS y exFAT no distinguen mayúsculas: `r3al` es la misma carpeta que `R3AL`
-        do_save_project(&mut sh, &[], None, "R3AL".into(), "R3AL".into(), None).unwrap();
-        assert_eq!(do_save_project(&mut sh, &[], None, "r3al".into(), "r3al".into(), None).unwrap_err(), "Esa carpeta ya la usa R3AL.");
+        // APFS y exFAT no distinguen mayúsculas: `nova` es la misma carpeta que `Nova`
+        do_save_project(&mut sh, &[], None, "Nova".into(), "Nova".into(), None).unwrap();
+        assert_eq!(do_save_project(&mut sh, &[], None, "nova".into(), "nova".into(), None).unwrap_err(), "Esa carpeta ya la usa Nova.");
         assert!(do_save_project(&mut sh, &[], None, "x".into(), "p/R".into(), None).is_err());
         assert!(do_save_project(&mut sh, &[], None, "x".into(), ".PENAPP".into(), None).is_err());
     }

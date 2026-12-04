@@ -62,11 +62,11 @@ mod tests {
         assert!(guard(Path::new("/tmp/r/a/b"), r).is_ok());
     }
     #[test] fn repo_paths_maps_both_sides() {
-        let p = RepoPaths::new(Path::new("/m"), Path::new("/d"), "Lemipay", "core").unwrap();
-        assert_eq!(p.mac, Path::new("/m/Lemipay/core"));
-        assert_eq!(p.drive, Path::new("/d/Lemipay/core"));
+        let p = RepoPaths::new(Path::new("/m"), Path::new("/d"), "Acme", "core").unwrap();
+        assert_eq!(p.mac, Path::new("/m/Acme/core"));
+        assert_eq!(p.drive, Path::new("/d/Acme/core"));
         assert_eq!(RepoPaths::new(Path::new("/m"), Path::new("/d"), "Praxis", ".").unwrap().mac, Path::new("/m/Praxis"));
-        for (proj, repo) in [("", "core"), ("Lemipay", "../x"), ("Lemipay", "/abs"), ("..", "core"), ("Lemipay", ""), (".", "core")] {
+        for (proj, repo) in [("", "core"), ("Acme", "../x"), ("Acme", "/abs"), ("..", "core"), ("Acme", ""), (".", "core")] {
             assert!(RepoPaths::new(Path::new("/m"), Path::new("/d"), proj, repo).is_err(), "{proj}/{repo}");
         }
     }

@@ -54,8 +54,9 @@ pendrive y UI. Falta la prueba manual con la app abierta (desenchufar a mitad, c
 6. **Comandos externos** (`bun`, `pnpm`, `yarn`, `cargo`, …) se corren con el PATH del shell del
    usuario (`$SHELL -ilc`), no con el PATH de la app.
 7. **Tests del motor con carpetas temporales.** Nunca apuntar tests ni pruebas automáticas a
-   `/Volumes/MateSanDisk/pen-proyects` ni a `~/Projects`: ahí están los proyectos reales. Para
-   probar a mano, usar una carpeta de prueba aparte (ej. `/Volumes/MateSanDisk/penapp-pruebas`).
+   las carpetas que la app tiene configuradas (la de la Mac y la del pendrive): ahí están los
+   proyectos reales. Para probar a mano, usar carpetas de prueba aparte (ej.
+   `/Volumes/<pendrive>/penapp-pruebas` y `~/penapp-pruebas-mac`).
 8. **Todo cambio en el motor viene con su test.**
 9. **Liviana**: no sumar dependencias (crates o npm) sin una razón concreta.
 10. Textos de la UI, errores y docs en **español**.

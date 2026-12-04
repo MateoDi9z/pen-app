@@ -44,7 +44,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     #[test] fn volume_of_extracts_volume() {
-        assert_eq!(volume_of(Path::new("/Volumes/MateSanDisk/pen-proyects")), Some(PathBuf::from("/Volumes/MateSanDisk")));
+        assert_eq!(volume_of(Path::new("/Volumes/MiPendrive/proyectos")), Some(PathBuf::from("/Volumes/MiPendrive")));
         assert_eq!(volume_of(Path::new("/Users/x/p")), None);
     }
     #[test] fn drive_status_cases() {
@@ -54,7 +54,7 @@ mod tests {
     }
     #[test] fn drive_status_folder_missing_when_volume_exists() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("pen-proyects");
+        let root = tmp.path().join("proyectos");
         assert_eq!(status_in(&root, Some(tmp.path())), DriveStatus::FolderMissing);
         assert_eq!(status_in(&root, Some(&tmp.path().join("otro"))), DriveStatus::Disconnected);
         assert_eq!(status_in(&root, None), DriveStatus::Disconnected);

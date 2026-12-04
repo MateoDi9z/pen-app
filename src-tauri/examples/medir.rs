@@ -1,6 +1,6 @@
 //! Mide traer → limpiar → editar → devolver sobre carpetas de PRUEBA.
 //! Uso: cargo run --release --example medir -- <raíz pendrive> <raíz Mac> <proyecto> <repo>
-//! Nunca apuntarlo a `pen-proyects` ni a `~/Projects` (AGENTS.md regla 7): se niega.
+//! Nunca apuntarlo a las carpetas reales de la app (AGENTS.md regla 7): se niega si están en su config.
 
 use penapp_lib::engine::{
     Cancel, ConflictPolicy, Excludes, Progress, RepoPaths, ReturnOutcome, bring, clean_regen, fsutil::human_bytes,
@@ -18,8 +18,7 @@ fn main() {
             exit(2);
         }
     };
-    let home = env::var("HOME").unwrap_or_default();
-    if drive.contains("pen-proyects") || mac.starts_with(&format!("{home}/Projects")) {
+    if is_real(drive) || is_real(mac) {
         eprintln!("Me niego: esas son las carpetas reales. Usá carpetas de prueba.");
         exit(2);
     }
@@ -71,6 +70,19 @@ fn main() {
         Ok(ReturnOutcome::Conflicts(c)) => println!("devolver: {} conflictos (no se aplicó nada)", c.len()),
         Err(e) => fail("devolver", e),
     }
+}
+
+/// ¿`dir` es (o está dentro de, o contiene) una carpeta que la app usa de verdad? Se lee su config.
+fn is_real(dir: &str) -> bool {
+    let home = env::var("HOME").unwrap_or_default();
+    let cfg = format!("{home}/Library/Application Support/com.penapp.desktop/config.json");
+    let Ok(v) = fs::read_to_string(cfg).map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap_or_default()) else {
+        return false;
+    };
+    let mut real: Vec<String> = v["drives"].as_array().into_iter().flatten().filter_map(|d| d["root"].as_str().map(String::from)).collect();
+    real.extend(v["mac_root"].as_str().map(String::from));
+    let dir = PathBuf::from(dir);
+    real.iter().map(PathBuf::from).any(|r| dir.starts_with(&r) || r.starts_with(&dir))
 }
 
 fn fail(what: &str, e: impl std::fmt::Display) -> ! {

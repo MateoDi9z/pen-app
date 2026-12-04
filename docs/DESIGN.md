@@ -6,7 +6,7 @@
 
 Todo el desarrollo vive en un pendrive. La Mac tiene poco disco (228 GB, ~17 GB libres hoy) y
 trabajar directo sobre el USB es lento. PENAPP es una app de escritorio para macOS que tiene la
-biblioteca de proyectos (Lemipay, R3AL, …) y, con un click, **trae** repos del pendrive a la Mac
+biblioteca de proyectos (Acme, Nova, …) y, con un click, **trae** repos del pendrive a la Mac
 para trabajar y los **devuelve** al pendrive al terminar, liberando el espacio de la Mac.
 
 Un proyecto tiene nombre, logo y varios repos (distintos lenguajes y package managers). Se puede
@@ -51,33 +51,33 @@ traer/devolver un repo, varios o todos.
 - Colgarse o romperse si se desconecta el pendrive, incluso a mitad de una copia.
 - Consumir CPU en reposo (nada de polling).
 
-## 5. Contexto real (medido el 2026-12-03)
+## 5. Contexto de referencia (un caso real, con nombres cambiados)
 
 - Mac: Apple Silicon (arm64), APFS, ~17 GB libres. Rust 1.94, tauri-cli 2.11.4, bun 1.4, pnpm 11,
   node 24 (vía nvm), yarn (vía nvm), git 2.54. Zig no está instalado. `rsync` es `openrsync`.
-- Pendrive `MateSanDisk`: APFS por USB, 123 GB, 84 GB libres. Proyectos en
-  `/Volumes/MateSanDisk/pen-proyects/<Proyecto>/…`.
-- Lemipay ocupa 20 GB; R3AL 9.6 GB. **La mayoría es regenerable**: `Lemipay/core/server/target`
-  9.7 GB, `Lemipay/core/.worktrees` 8.5 GB (worktrees con sus propios `target`/`node_modules`),
-  varios `node_modules` de 1–2 GB. Sin eso, Lemipay/core baja a unos cientos de MB.
+- Pendrive `MiPendrive`: APFS por USB, 123 GB, 84 GB libres. Proyectos en
+  `/Volumes/MiPendrive/proyectos/<Proyecto>/…`.
+- Acme ocupa 20 GB; Nova 9.6 GB. **La mayoría es regenerable**: `Acme/core/server/target`
+  9.7 GB, `Acme/core/.worktrees` 8.5 GB (worktrees con sus propios `target`/`node_modules`),
+  varios `node_modules` de 1–2 GB. Sin eso, Acme/core baja a unos cientos de MB.
 - Recorrer el pendrive con `node_modules`/`target` adentro tarda minutos (`du` superó 2 min): el
   costo está en la cantidad de archivos, no en los bytes.
-- Repos anidados: R3AL tiene `web/frontend`, `web/backend`, `services/api`, … (13 repos en total).
+- Repos anidados: Nova tiene `web/frontend`, `web/backend`, `services/api`, … (13 repos en total).
 - Package managers presentes: bun, cargo, yarn 1.22 (clásico, sin `.yarnrc.yml`), pnpm. Un repo
-  (`R3AL/services/whitelabel-demo-builder`) tiene `pnpm-lock.yaml` **y** `bun.lock`.
-- Los lockfiles no siempre están en la raíz del repo: `Lemipay/core/server/Cargo.lock`,
-  `Lemipay/core/client/bun.lock`.
+  (`Nova/services/demo-builder`) tiene `pnpm-lock.yaml` **y** `bun.lock`.
+- Los lockfiles no siempre están en la raíz del repo: `Acme/core/server/Cargo.lock`,
+  `Acme/core/client/bun.lock`.
 - Worktrees en `<repo>/.worktrees/<nombre>`. Git guarda rutas absolutas en los dos sentidos
-  (`<worktree>/.git` y `<repo>/.git/worktrees/<n>/gitdir`); las de `Lemipay/app` ya están rotas
-  (apuntan a `~/Faculty/...`).
-- Ya existe `~/Projects/Lemipay/infra` en la Mac, además de la copia en el pendrive.
+  (`<worktree>/.git` y `<repo>/.git/worktrees/<n>/gitdir`); las de `Acme/app` ya están rotas
+  (apuntan a otra carpeta vieja).
+- Ya existe `~/Projects/Acme/infra` en la Mac, además de la copia en el pendrive.
 
 **Medido con la v1** (motor en release, `just medir`, carpetas de prueba en el mismo pendrive):
 
 | Repo | Traer | Limpiar pendrive | Devolver con cambios |
 |---|---|---|---|
-| `Lemipay/docs` (404 entradas, 1 MB) | 0,10 s | — | 0,09 s |
-| `R3AL/web/backend` (2915 entradas, 57 MB sin `node_modules`) | 1,08 s | 17,2 s (en segundo plano) | 0,31 s |
+| `Acme/docs` (404 entradas, 1 MB) | 0,10 s | — | 0,09 s |
+| `Nova/web/backend` (2915 entradas, 57 MB sin `node_modules`) | 1,08 s | 17,2 s (en segundo plano) | 0,31 s |
 
 Para comparar: copiar ese backend con `node_modules` (1,3 GB) con `cp -Rp` tardó 77 min.
 En reposo (binario release de 10 MB, app abierta sin actividad): 0,0 % de CPU en `top`, ~27 MB de
@@ -105,11 +105,11 @@ compilar esta app, no a los proyectos del usuario.
 ## 7. Modelo
 
 - **Raíces** (configurables): `mac_root` (default `~/Projects`) y, por disco, `drive.root`
-  (default `/Volumes/MateSanDisk/pen-proyects`).
+  (default `/Volumes/MiPendrive/proyectos`).
 - **Disco**: `{ id, nombre, root }`. v1: uno.
 - **Proyecto**: `{ id, nombre, logo, drive_id, dir }`. `dir` es relativo y vale igual en los dos
-  lados (default = nombre). Ej.: Lemipay → `~/Projects/Lemipay` ↔
-  `/Volumes/MateSanDisk/pen-proyects/Lemipay`.
+  lados (default = nombre). Ej.: Acme → `~/Projects/Acme` ↔
+  `/Volumes/MiPendrive/proyectos/Acme`.
 - **Repo**: `{ path }` relativo al proyecto (`core`, `web/frontend`; `.` si el proyecto entero es
   un solo repo) + overrides de preparación (§12). Rutas: `M = mac_root/dir/path`,
   `D = drive.root/dir/path`.
@@ -117,7 +117,7 @@ compilar esta app, no a los proyectos del usuario.
 - Los archivos sueltos en la carpeta del proyecto que no pertenecen a ningún repo no viajan.
 - **Sin superposiciones:** dos proyectos no pueden usar la misma carpeta ni una dentro de la otra, y
   dentro de un proyecto dos repos tampoco (se moverían dos veces). La comparación no distingue
-  mayúsculas (APFS y exFAT tampoco: `r3al` es la misma carpeta que `R3AL`). `.penapp` no puede ser
+  mayúsculas (APFS y exFAT tampoco: `nova` es la misma carpeta que `Nova`). `.penapp` no puede ser
   la carpeta de un proyecto. Las raíces `mac_root` y `drive.root` no pueden ser la misma ni estar una dentro de
   la otra.
 
@@ -264,7 +264,7 @@ archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de
 ## 12. Preparar (instalar / compilar)
 
 - **Los pasos los define el usuario, por repo.** Cada repo tiene una lista ordenada de pasos
-  `{ carpeta relativa, comando }` (ej. Lemipay/core: `client` → `bun install --frozen-lockfile`,
+  `{ carpeta relativa, comando }` (ej. Acme/core: `client` → `bun install --frozen-lockfile`,
   `server` → `cargo build --locked`). Ahí entra cualquier cosa que haga falta además de instalar
   (`just setup`, generar código, etc.). Un repo sin pasos no se prepara.
 - **La app sugiere, el usuario confirma.** Al agregar un repo, la app busca lockfiles (hasta
@@ -273,7 +273,7 @@ archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de
   usuario no vio.** Botón "volver a sugerir" en la edición del repo.
 
   ```
-  Lemipay › core · pasos al traer (en orden, en la Mac)
+  Acme › core · pasos al traer (en orden, en la Mac)
     carpeta   comando
     client    bun install --frozen-lockfile        ✕
     server    cargo build --locked                 ✕
@@ -339,7 +339,7 @@ archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de
 - Vigilar `/Volumes` con FSEvents (crate `notify`, no recursivo): al montar/desmontar, re-chequear y
   avisar a la UI. Cero polling.
 - Volver a chequear justo antes de cada operación.
-- Si el volumen está montado pero falta la carpeta: "No encuentro `pen-proyects` en MateSanDisk"
+- Si el volumen está montado pero falta la carpeta: "No encuentro `proyectos` en MiPendrive"
   con acceso directo a ajustes.
 - Sin pendrive: la columna derecha se ve deshabilitada con el aviso; lo que está en la Mac sigue
   visible y usable; los botones de mover quedan deshabilitados con el motivo.
@@ -364,22 +364,22 @@ archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de
 
 ```
 ┌───────────────────────────────────────────────────────────────────────────┐
-│ PENAPP                         ● MateSanDisk conectado    + Proyecto    ⚙ │
+│ PENAPP                         ● MiPendrive conectado    + Proyecto    ⚙ │
 ├──────────────────────────────────┬────────────────────────────────────────┤
-│ EN ESTA MAC · 17 GB libres       │ MATESANDISK · 84 GB libres             │
+│ EN ESTA MAC · 17 GB libres       │ MIPENDRIVE · 84 GB libres             │
 │                                  │                                        │
-│ ┌─[L]─ Lemipay ──────────────┐   │ ┌─[R]─ R3AL ──────────────── 9 repos ┐ │
+│ ┌─[L]─ Acme ──────────────┐   │ ┌─[R]─ Nova ──────────────── 9 repos ┐ │
 │ │ ☑ core      ● listo        │   │ │ ☐ web/frontend                     │ │
 │ │ ☑ app       ◐ bun install… │   │ │ ☐ web/backend                      │ │
 │ │ ☐ Todos     [ Devolver → ] │   │ │ ☐ services/api           …         │ │
 │ └────────────────────────────┘   │ │ ☐ Todos        [ ← Traer ]         │ │
 │                                  │ └────────────────────────────────────┘ │
-│                                  │ ┌─[L]─ Lemipay ───────────── 2 repos ┐ │
+│                                  │ ┌─[L]─ Acme ───────────── 2 repos ┐ │
 │                                  │ │ ☐ docs   ☐ infra   [ ← Traer ]     │ │
 │                                  │ └────────────────────────────────────┘ │
 ├──────────────────────────────────┴────────────────────────────────────────┤
-│ Copiando Lemipay/core → Mac  ███████░░░  142 MB / 210 MB · 85 MB/s · 1s  ✕ │
-│ En cola: Lemipay/app                                          ver logs ▾  │
+│ Copiando Acme/core → Mac  ███████░░░  142 MB / 210 MB · 85 MB/s · 1s  ✕ │
+│ En cola: Acme/app                                          ver logs ▾  │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 

@@ -190,7 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn suggest_steps_lemipay_core_shape() {
+    fn suggest_steps_acme_core_shape() {
         let t = tempfile::tempdir().unwrap();
         touch(&t.path().join("client/bun.lock"));
         touch(&t.path().join("server/Cargo.lock"));

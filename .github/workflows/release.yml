@@ -1,0 +1,45 @@
+name: Release
+
+# Se publica una versión al pushear un tag: git tag v0.2.0 && git push origin v0.2.0
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build y release (macOS, Apple Silicon)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Dependencias del frontend
+        run: bun install --frozen-lockfile
+      - name: Build de la app
+        run: bun tauri build --bundles app
+      - name: Empaquetar
+        run: tar -czf PENAPP-aarch64.app.tar.gz -C src-tauri/target/release/bundle/macos PENAPP.app
+      - name: Publicar el release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<'NOTES'
+          ## Instalar
+
+          ```sh
+          curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/install.sh | sh
+          ```
+
+          Mac con Apple Silicon. Deja `PENAPP.app` en `/Applications`.
+
+          NOTES
+          gh release create "${{ github.ref_name }}" \
+            --title "PENAPP ${{ github.ref_name }}" \
+            --generate-notes --notes-file notes.md \
+            PENAPP-aarch64.app.tar.gz scripts/install.sh

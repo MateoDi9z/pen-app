@@ -59,8 +59,8 @@ impl Default for Config {
             mac_root: home.join("Projects"),
             drives: vec![Drive {
                 id: "main".into(),
-                name: "MateSanDisk".into(),
-                root: "/Volumes/MateSanDisk/pen-proyects".into(),
+                name: "MiPendrive".into(),
+                root: "/Volumes/MiPendrive/proyectos".into(),
             }],
             excludes: Excludes::default(),
             projects: vec![],
@@ -124,7 +124,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let c = Config::default();
         assert!(c.mac_root.ends_with("Projects"));
-        assert_eq!(c.drives[0].root, Path::new("/Volumes/MateSanDisk/pen-proyects"));
+        assert_eq!(c.drives[0].root, Path::new("/Volumes/MiPendrive/proyectos"));
         c.save(t.path()).unwrap();
         assert_eq!(Config::load(t.path()).unwrap(), c);
     }
@@ -154,7 +154,7 @@ mod tests {
         assert!(c.projects[1].repos.is_empty());
     }
     #[test] fn slug_normalizes() {
-        assert_eq!(slug("Lemipay App!"), "lemipay-app");
+        assert_eq!(slug("Acme App!"), "acme-app");
         assert_eq!(slug("Ñandú  Café"), "nandu-cafe");
         assert_eq!(slug("!!!"), "proyecto");
     }

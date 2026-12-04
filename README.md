@@ -9,10 +9,10 @@
 Un click para traer un repo a la Mac (con sus dependencias instaladas), otro para devolverlo
 al pendrive y liberar el espacio. Sin perder nunca un archivo.
 
-[![CI](https://github.com/MateoDi9z/penapp/actions/workflows/ci.yml/badge.svg)](https://github.com/MateoDi9z/penapp/actions/workflows/ci.yml)
-[![Stars](https://img.shields.io/github/stars/MateoDi9z/penapp?style=flat&logo=github)](https://github.com/MateoDi9z/penapp/stargazers)
-[![Contributors](https://img.shields.io/github/contributors/MateoDi9z/penapp)](https://github.com/MateoDi9z/penapp/graphs/contributors)
-[![Last commit](https://img.shields.io/github/last-commit/MateoDi9z/penapp)](https://github.com/MateoDi9z/penapp/commits/master)
+[![CI](https://github.com/MateoDi9z/pen-app/actions/workflows/ci.yml/badge.svg)](https://github.com/MateoDi9z/pen-app/actions/workflows/ci.yml)
+[![Stars](https://img.shields.io/github/stars/MateoDi9z/pen-app?style=flat&logo=github)](https://github.com/MateoDi9z/pen-app/stargazers)
+[![Contributors](https://img.shields.io/github/contributors/MateoDi9z/pen-app)](https://github.com/MateoDi9z/pen-app/graphs/contributors)
+[![Last commit](https://img.shields.io/github/last-commit/MateoDi9z/pen-app)](https://github.com/MateoDi9z/pen-app/commits/master)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-black?logo=apple)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)
@@ -68,14 +68,23 @@ Estas reglas no se negocian (están en [`AGENTS.md`](AGENTS.md) y cubiertas por 
 | UI | Svelte 5 + TypeScript + Vite |
 | Tareas | [just](https://github.com/casey/just) · [bun](https://bun.sh) |
 
-## Empezar
+## Instalar
+
+```sh
+curl -fsSL https://github.com/MateoDi9z/pen-app/releases/latest/download/install.sh | sh
+```
+
+Baja la última versión ya compilada y la deja en `/Applications` (Mac con Apple Silicon). Cada
+versión está en [Releases](https://github.com/MateoDi9z/pen-app/releases), con sus cambios.
+
+## Empezar (desarrollo)
 
 Necesitás macOS (Apple Silicon), [Rust](https://rustup.rs), [bun](https://bun.sh) y
 [just](https://github.com/casey/just).
 
 ```sh
-git clone https://github.com/MateoDi9z/penapp.git
-cd penapp
+git clone https://github.com/MateoDi9z/pen-app.git
+cd pen-app
 bun install
 just dev      # la app en modo desarrollo
 ```
@@ -105,13 +114,13 @@ docs/DESIGN.md          el diseño completo, con el porqué de cada decisión
 ¡Los PRs son bienvenidos! Leé [`CONTRIBUTING.md`](CONTRIBUTING.md). Todo entra por pull request
 y se mergea con la aprobación del mantenedor.
 
-<a href="https://github.com/MateoDi9z/penapp/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=MateoDi9z/penapp" alt="Contributors" />
+<a href="https://github.com/MateoDi9z/pen-app/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=MateoDi9z/pen-app" alt="Contributors" />
 </a>
 
 ## Star history
 
-[![Star History Chart](https://api.star-history.com/svg?repos=MateoDi9z/penapp&type=Date)](https://star-history.com/#MateoDi9z/penapp&Date)
+[![Star History Chart](https://api.star-history.com/svg?repos=MateoDi9z/pen-app&type=Date)](https://star-history.com/#MateoDi9z/pen-app&Date)
 
 ## Licencia
 
