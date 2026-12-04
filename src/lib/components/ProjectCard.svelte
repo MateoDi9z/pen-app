@@ -207,6 +207,6 @@
   @keyframes spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
   .pill { flex: none; padding: 0 8px; border-radius: 999px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
-  img, .logo { width: 24px; height: 24px; border-radius: 6px; flex: none; object-fit: cover; }
+  img, .logo { width: 24px; height: 24px; border-radius: 6px; flex: none; object-fit: contain; }
   .logo { display: grid; place-items: center; color: #fff; font-size: 11px; font-weight: 600; }
 </style>
