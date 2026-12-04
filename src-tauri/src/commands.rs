@@ -517,6 +517,18 @@ pub fn on_volumes_changed(core: &Core) {
     }
 }
 
+/// `warp://action/new_tab?path=…` con la ruta codificada: Warp abre una pestaña en esa carpeta.
+fn warp_url(dir: &Path) -> String {
+    let mut out = String::from("warp://action/new_tab?path=");
+    for &b in dir.as_os_str().as_encoded_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 // ---------- comandos ----------
 
 type Cx<'a> = TauriState<'a, Arc<Core>>;
@@ -691,12 +703,31 @@ pub async fn read_log(core: Cx<'_>, project: String, repo: String) -> Result<Str
     .await
 }
 
+#[tauri::command]
+pub async fn open_terminal(core: Cx<'_>, project: String, repo: String, mac: bool) -> Result<(), String> {
+    blocking(core, move |c| {
+        let p = paths_of(&lock(&c.shared), &project, &repo)?;
+        let dir = if mac { p.mac } else { p.drive };
+        if !dir.is_dir() {
+            return Err(format!("No encuentro {}.", dir.display()));
+        }
+        let ok = std::process::Command::new("/usr/bin/open").arg(warp_url(&dir)).status().is_ok_and(|st| st.success());
+        if ok { Ok(()) } else { Err("No pude abrir Warp. ¿Está instalado?".into()) }
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{Drive, Project, Repo};
     use crate::state::{Location, RepoState, State, repo_key};
     use std::{fs, path::PathBuf};
+
+    #[test]
+    fn warp_url_encodes_the_path() {
+        assert_eq!(warp_url(Path::new("/Volumes/Mi Disco/año")), "warp://action/new_tab?path=/Volumes/Mi%20Disco/a%C3%B1o");
+    }
 
     struct Fx { _t: tempfile::TempDir, mac: PathBuf, drive: PathBuf, m: Mutex<Shared> }
     fn fx(loc: Option<Location>) -> Fx {
