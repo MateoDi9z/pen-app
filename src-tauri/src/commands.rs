@@ -730,6 +730,21 @@ pub async fn open_in(core: Cx<'_>, project: String, repo: String, mac: bool, fin
     .await
 }
 
+#[tauri::command]
+/// Abre en Finder la carpeta donde están todos los proyectos (de la Mac o del pendrive).
+pub async fn open_root(core: Cx<'_>, mac: bool) -> Result<(), String> {
+    blocking(core, move |c| {
+        let cfg = &lock(&c.shared).config;
+        let dir = if mac { cfg.mac_root.clone() } else { cfg.drives.first().map(|d| d.root.clone()).ok_or("No hay ningún disco configurado.")? };
+        if !dir.is_dir() {
+            return Err(format!("No encuentro {}.", dir.display()));
+        }
+        let ok = std::process::Command::new("/usr/bin/open").arg(&dir).status().is_ok_and(|st| st.success());
+        if ok { Ok(()) } else { Err("No pude abrir Finder.".into()) }
+    })
+    .await
+}
+
 /// `/Volumes/<disco>` que contiene `root`; `None` si no está en un disco externo.
 fn volume_of(root: &Path) -> Option<PathBuf> {
     let mut c = root.components();
