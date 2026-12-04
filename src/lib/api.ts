@@ -49,12 +49,14 @@ export type ProjectView = {
   dir: string
   repos: RepoView[]
 }
+export type Theme = 'auto' | 'light' | 'dark'
 export type View = {
   first_run: boolean
   mac_root: string
   mac_free: number
   drive: { id: string; name: string; root: string; status: DriveStatus; free: number | null }
   excludes: Excludes
+  theme: Theme
   projects: ProjectView[]
   queue: JobInfo[]
   notices: string[]
@@ -74,6 +76,7 @@ export type Event =
 export const getView = () => invoke<View>('get_view')
 export const saveSettings = (macRoot: string, driveName: string, driveRoot: string, excludes: Excludes) =>
   invoke<void>('save_settings', { macRoot, driveName, driveRoot, excludes })
+export const setTheme = (theme: Theme) => invoke<void>('set_theme', { theme })
 export const saveProject = (id: string | null, name: string, dir: string, logoSrc: string | null) =>
   invoke<string>('save_project', { id, name, dir, logoSrc })
 export const removeProject = (id: string) => invoke<void>('remove_project', { id })

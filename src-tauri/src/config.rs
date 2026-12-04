@@ -43,6 +43,16 @@ pub struct Project {
     pub repos: Vec<Repo>,
 }
 
+/// Apariencia de la app; `Auto` sigue al sistema.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -50,6 +60,7 @@ pub struct Config {
     pub drives: Vec<Drive>,
     pub excludes: Excludes,
     pub projects: Vec<Project>,
+    pub theme: Theme,
 }
 
 impl Default for Config {
@@ -64,6 +75,7 @@ impl Default for Config {
             }],
             excludes: Excludes::default(),
             projects: vec![],
+            theme: Theme::Auto,
         }
     }
 }
@@ -141,6 +153,9 @@ mod tests {
         let c = Config::load(t.path()).unwrap();
         assert_eq!(c.mac_root, Path::new("/m"));
         assert_eq!(c.drives.len(), 1);
+        assert_eq!(c.theme, Theme::Auto);
+        std::fs::write(t.path().join("config.json"), r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(Config::load(t.path()).unwrap().theme, Theme::Dark);
     }
     #[test] fn config_partial_projects_and_repos_load_with_defaults() {
         let t = tempfile::tempdir().unwrap();

@@ -1,6 +1,6 @@
 //! Comandos de Tauri: la capa fina entre la UI y el motor. La lógica pura vive en funciones sobre
 //! `&mut Shared` (testeables en tempdirs); los comandos solo toman el lock y delegan.
-use crate::config::{Config, Project, Repo, Step, slug};
+use crate::config::{Config, Project, Repo, Step, Theme, slug};
 use crate::drive::{DriveStatus, drive_status};
 use crate::engine::{
     Cancel, Excludes, RepoPaths, fsutil::{dir_size, free_bytes, write_atomic}, git::linked_worktrees, guard,
@@ -85,6 +85,7 @@ pub struct View {
     pub mac_free: u64,
     pub drive: DriveView,
     pub excludes: Excludes,
+    pub theme: Theme,
     pub projects: Vec<ProjectView>,
     pub queue: Vec<JobInfo>,
     pub notices: Vec<String>,
@@ -134,6 +135,7 @@ fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec
             free: (status == DriveStatus::Connected).then(|| free_bytes(&d.root).ok()).flatten(),
         },
         excludes: c.excludes.clone(),
+        theme: c.theme,
         projects,
         queue,
         notices,
@@ -565,6 +567,29 @@ pub async fn save_settings(core: Cx<'_>, mac_root: String, drive_name: String, d
         let w = do_save_settings(&mut lock(&c.shared), &c.worker.queue(), mac_root, drive_name, drive_root, excludes)?;
         notify_repos(c, w);
         c.sink.emit(Event::DriveChanged);
+        Ok(())
+    })
+    .await
+}
+
+pub fn native_theme(t: Theme) -> Option<tauri::Theme> {
+    match t {
+        Theme::Auto => None,
+        Theme::Light => Some(tauri::Theme::Light),
+        Theme::Dark => Some(tauri::Theme::Dark),
+    }
+}
+
+/// Aparte de `save_settings`: cambiar el tema no depende de dónde estén los repos.
+#[tauri::command]
+pub async fn set_theme(core: Cx<'_>, window: tauri::Window, theme: Theme) -> Result<(), String> {
+    window.set_theme(native_theme(theme)).map_err(s)?;
+    blocking(core, move |c| {
+        let mut sh = lock(&c.shared);
+        let mut cfg = sh.config.clone();
+        cfg.theme = theme;
+        cfg.save(&sh.data_dir).map_err(s)?;
+        sh.config = cfg;
         Ok(())
     })
     .await
@@ -1018,6 +1043,7 @@ mod tests {
             mac_root: mac.clone(),
             drives: vec![Drive { id: "main".into(), name: "D".into(), root: drive.clone() }],
             excludes: Default::default(),
+            theme: Default::default(),
             projects: vec![Project { id: "p".into(), name: "P".into(), logo: None, drive_id: "main".into(), dir: "P".into(),
                 repos: vec![Repo { path: "r".into(), name: None, steps: vec![], steps_in_worktrees: false }] }],
         };

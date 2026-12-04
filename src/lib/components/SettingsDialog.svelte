@@ -1,7 +1,7 @@
 <script lang="ts">
   import { ask, open } from '@tauri-apps/plugin-dialog'
   import { getVersion } from '@tauri-apps/api/app'
-  import { checkUpdate, saveSettings } from '../api'
+  import { checkUpdate, saveSettings, setTheme, type Theme } from '../api'
   import { installUpdate, refresh, store } from '../store.svelte'
   import Modal from './Modal.svelte'
 
@@ -20,6 +20,17 @@
   let dirs = $state(v.excludes.dirs.join('\n'))
   let files = $state(v.excludes.files.join('\n'))
   let error = $state('')
+  let theme = $state(v.theme)
+
+  // se aplica al toque, sin esperar a Guardar (que se bloquea con repos en la Mac)
+  async function changeTheme(t: Theme) {
+    try {
+      await setTheme(t)
+      if (store.view) store.view.theme = t
+    } catch (e) {
+      error = String(e)
+    }
+  }
   let version = $state('')
   getVersion().then((v) => (version = v))
   let checking = $state(false)
@@ -98,6 +109,13 @@
   </label>
   <label>Archivos que nunca viajan (se pierden al devolver), uno por línea
     <textarea rows="3" bind:value={files}></textarea>
+  </label>
+  <label>Apariencia
+    <select bind:value={theme} onchange={() => changeTheme(theme)}>
+      <option value="auto">Automática (como el sistema)</option>
+      <option value="light">Clara</option>
+      <option value="dark">Oscura</option>
+    </select>
   </label>
   {#if !welcome}
     <div class="field">
