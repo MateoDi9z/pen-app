@@ -101,6 +101,7 @@ export const openIn = (project: string, repo: string, mac: boolean, finder: bool
 
 export const cloneRepo = (id: string, url: string, mac: boolean) =>
   invoke<string>('clone_repo', { id, url, mac })
+export const openRoot = (mac: boolean) => invoke<void>('open_root', { mac })
 
 export const onEvent = (fn: (e: Event) => void): Promise<UnlistenFn> =>
   listen<Event>('penapp', (e) => fn(e.payload))
