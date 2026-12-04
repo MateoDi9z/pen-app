@@ -2,7 +2,7 @@ name: Release
 
 # Desde GitHub: Actions → Release → Run workflow → versión (ej. 0.2.0).
 # Crea el tag v<versión> sobre el commit elegido, compila la app y publica el release con el comando
-# para instalar, los commits desde el tag anterior y las notas que genera GitHub (PRs y contribuidores).
+# para instalar, los commits directos (sin PR) desde el tag anterior y las notas que genera GitHub (PRs y contribuidores).
 on:
   workflow_dispatch:
     inputs:
@@ -52,14 +52,14 @@ jobs:
           Mac con Apple Silicon. Deja `PENAPP.app` en `/Applications`.
 
           NOTES
-          # Changelog: todos los commits desde el tag anterior (incluye lo que no pasó por un PR).
+          # Commits que no pasaron por un PR (los de PR terminan en "(#N)" y ya los lista GitHub abajo);
+          # sin los commits de versión. La sección solo aparece si hay alguno.
           PREV=$(git describe --tags --abbrev=0 2>/dev/null || true)
-          {
-            echo '## Cambios'
-            echo
-            git log --no-merges --reverse --format='* %s (%H)' "${PREV:+$PREV..}HEAD"
-            echo
-          } >> notes.md
+          DIRECT=$(git log --no-merges --reverse --format='* %s (%H)' "${PREV:+$PREV..}HEAD" \
+            | grep -Ev '\(#[0-9]+\) \([0-9a-f]+\)$|^\* chore: v[0-9]+\.[0-9]+\.[0-9]+ ' || true)
+          if [ -n "$DIRECT" ]; then
+            printf '## Commits directos (sin PR)\n\n%s\n\n' "$DIRECT" >> notes.md
+          fi
           # --generate-notes suma abajo lo de GitHub: PRs mergeados con autor y link, nuevos contribuidores y Full Changelog.
           gh release create "$TAG" --target "${{ github.sha }}" \
             --title "PENAPP $TAG" \
