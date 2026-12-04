@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 
 export type Step = { dir: string; cmd: string }
-export type Repo = { path: string; steps: Step[]; steps_in_worktrees: boolean }
+export type Repo = { path: string; name: string | null; steps: Step[]; steps_in_worktrees: boolean }
 export type Location = 'drive' | 'mac' | 'both' | 'missing'
 export type DriveStatus = 'connected' | 'folder_missing' | 'disconnected'
 export type SetupStatus =
@@ -35,6 +35,7 @@ export type JobResult =
 export type Excludes = { dirs: string[]; files: string[] }
 export type RepoView = {
   path: string
+  name: string | null
   location: Location
   steps: Step[]
   steps_in_worktrees: boolean

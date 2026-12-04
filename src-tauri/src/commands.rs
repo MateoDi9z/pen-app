@@ -60,6 +60,7 @@ pub struct DriveView {
 #[derive(Serialize)]
 pub struct RepoView {
     pub path: String,
+    pub name: Option<String>,
     pub location: Location,
     pub steps: Vec<Step>,
     pub steps_in_worktrees: bool,
@@ -108,6 +109,7 @@ fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec
                     let st = sh.state.repos.get(&key);
                     RepoView {
                         path: r.path.clone(),
+                        name: r.name.clone(),
                         location: st.map_or(Location::Missing, |x| x.location),
                         steps: r.steps.clone(),
                         steps_in_worktrees: r.steps_in_worktrees,
@@ -349,7 +351,9 @@ pub fn do_set_repos(sh: &mut Shared, queue: &[JobInfo], id: &str, repos: Vec<Rep
         return Err(busy_err());
     }
     let mut seen = std::collections::HashSet::new();
-    let repos: Vec<Repo> = repos.into_iter().filter(|r| seen.insert(r.path.clone())).collect();
+    let repos: Vec<Repo> = repos.into_iter().filter(|r| seen.insert(r.path.clone()))
+        .map(|r| Repo { name: r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(Into::into), ..r })
+        .collect();
     for r in &repos {
         check_rel(&r.path).map_err(s)?;
         r.steps.iter().try_for_each(|st| check_rel(&st.dir)).map_err(s)?;
@@ -745,7 +749,7 @@ mod tests {
             drives: vec![Drive { id: "main".into(), name: "D".into(), root: drive.clone() }],
             excludes: Default::default(),
             projects: vec![Project { id: "p".into(), name: "P".into(), logo: None, drive_id: "main".into(), dir: "P".into(),
-                repos: vec![Repo { path: "r".into(), steps: vec![], steps_in_worktrees: false }] }],
+                repos: vec![Repo { path: "r".into(), name: None, steps: vec![], steps_in_worktrees: false }] }],
         };
         let mut state = State::default();
         if let Some(l) = loc { state.repos.insert(repo_key("p", "r"), RepoState { location: l, pending_clean: vec![] }); }
@@ -793,7 +797,7 @@ mod tests {
         let e = do_set_repos(&mut sh, &[], "p", vec![]).unwrap_err();
         assert_eq!(e, "Primero devolvé r: está en la Mac.");
         assert_eq!(sh.config.projects[0].repos.len(), 1);
-        let r = |p: &str| Repo { path: p.into(), steps: vec![], steps_in_worktrees: false };
+        let r = |p: &str| Repo { path: p.into(), name: None, steps: vec![], steps_in_worktrees: false };
         do_set_repos(&mut sh, &[], "p", vec![r("r"), r("r"), r("s")]).unwrap();
         assert_eq!(sh.config.projects[0].repos.len(), 2);
         assert!(do_set_repos(&mut sh, &[], "p", vec![r("../x")]).is_err());
@@ -889,10 +893,18 @@ mod tests {
         assert!(do_save_project(&mut sh, &[], None, "x".into(), "p/R".into(), None).is_err());
         assert!(do_save_project(&mut sh, &[], None, "x".into(), ".PENAPP".into(), None).is_err());
     }
+    #[test] fn set_repos_trims_names_and_drops_blank_ones() {
+        let f = fx(None);
+        let mut sh = f.m.lock().unwrap();
+        let r = |p: &str, n: &str| Repo { path: p.into(), name: Some(n.into()), steps: vec![], steps_in_worktrees: false };
+        do_set_repos(&mut sh, &[], "p", vec![r("r", "  Web  "), r("s", "   ")]).unwrap();
+        let names: Vec<_> = sh.config.projects[0].repos.iter().map(|r| r.name.as_deref()).collect();
+        assert_eq!(names, [Some("Web"), None]);
+    }
     #[test] fn set_repos_rejects_nested_repo_paths() {
         let f = fx(None);
         let mut sh = f.m.lock().unwrap();
-        let r = |p: &str| Repo { path: p.into(), steps: vec![], steps_in_worktrees: false };
+        let r = |p: &str| Repo { path: p.into(), name: None, steps: vec![], steps_in_worktrees: false };
         for paths in [vec![".", "web"], vec!["a", "a/b"], vec!["a", "./a"], vec!["a/", "a"]] {
             let e = do_set_repos(&mut sh, &[], "p", paths.iter().map(|x| r(x)).collect()).unwrap_err();
             assert!(e.starts_with("Esa carpeta ya la usa P/"), "{paths:?}: {e}");
@@ -909,7 +921,7 @@ mod tests {
         {
             let mut sh = f.m.lock().unwrap();
             sh.config.projects.push(Project { id: "q".into(), name: "Q".into(), logo: None, drive_id: "main".into(), dir: "P".into(),
-                repos: vec![Repo { path: ".".into(), steps: vec![], steps_in_worktrees: false }] });
+                repos: vec![Repo { path: ".".into(), name: None, steps: vec![], steps_in_worktrees: false }] });
             sh.state.repos.insert(repo_key("q", "."), RepoState { location: Location::Mac, pending_clean: vec![] });
         }
         // sin la copia de la Mac todavía: nunca llega a la Papelera aunque falte el chequeo
@@ -927,7 +939,7 @@ mod tests {
         {
             let mut sh = f.m.lock().unwrap();
             sh.config.projects.push(Project { id: "q".into(), name: "Q".into(), logo: None, drive_id: "main".into(), dir: "p".into(),
-                repos: vec![Repo { path: "R".into(), steps: vec![], steps_in_worktrees: false }] });
+                repos: vec![Repo { path: "R".into(), name: None, steps: vec![], steps_in_worktrees: false }] });
             sh.state.repos.insert(repo_key("q", "R"), RepoState { location: Location::Mac, pending_clean: vec![] });
         }
         // primero sin la carpeta de la Mac: aunque faltara el chequeo, nada llega a la Papelera

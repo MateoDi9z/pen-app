@@ -1,7 +1,7 @@
 <script lang="ts">
   import * as api from '../api'
   import { humanBytes } from '../format'
-  import { jobLabel, projectName, store } from '../store.svelte'
+  import { jobLabel, store } from '../store.svelte'
 
   const words = { scanning: 'Revisando', copying: 'Copiando', verifying: 'Verificando', finishing: 'Terminando', cleaning: 'Limpiando pendrive' }
   const a = $derived(store.activity)
@@ -23,7 +23,7 @@
     {#if job}
       <span class="what">
         {job.kind === 'clean' ? words.cleaning : a ? words[a.progress.phase] : words.scanning}
-        {projectName(job.repo.project)}/{job.repo.repo}{dir(job.kind)}
+        {jobLabel(job)}{dir(job.kind)}
       </span>
       {#if a}
         <progress max={a.progress.bytes_total || 1} value={a.progress.bytes_done}></progress>

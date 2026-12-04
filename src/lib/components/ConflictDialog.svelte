@@ -1,6 +1,6 @@
 <script lang="ts">
   import { enqueue, type Conflict, type Kind } from '../api'
-  import { keyOf, refresh, store } from '../store.svelte'
+  import { keyOf, refresh, repoLabel, store } from '../store.svelte'
   import Modal from './Modal.svelte'
 
   let { project, repo }: { project: string; repo: string } = $props()
@@ -28,7 +28,7 @@
   }
 </script>
 
-<Modal title="Conflictos en {repo}" onclose={close}>
+<Modal title="Conflictos en {repoLabel({ project, repo })}" onclose={close}>
   <p>Estos archivos cambiaron en los dos lados desde la última vez. No se pisó nada.</p>
   <ul>
     {#each list.slice(0, 200) as c (c.path)}

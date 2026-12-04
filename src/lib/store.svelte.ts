@@ -58,9 +58,15 @@ export function projectName(id: string) {
   return store.view?.projects.find((p) => p.id === id)?.name ?? id
 }
 
+/** "Proyecto/repo" con el nombre del repo si tiene uno. */
+export function repoLabel(k: RepoKey) {
+  const r = store.view?.projects.find((p) => p.id === k.project)?.repos.find((r) => r.path === k.repo)
+  return `${projectName(k.project)}/${r?.name ?? k.repo}`
+}
+
 async function notify(job: JobInfo, result: JobResult) {
   if (document.hasFocus()) return
-  const name = `${projectName(job.repo.project)}/${job.repo.repo}`
+  const name = repoLabel(job.repo)
   let body: string | null = null
   if (result.type === 'error') body = result.message
   else if (result.type === 'conflicts') body = `${name}: hay conflictos, resolvelos en PENAPP`
@@ -77,7 +83,7 @@ async function notify(job: JobInfo, result: JobResult) {
   }
 }
 
-export const jobLabel = (j: JobInfo) => `${projectName(j.repo.project)}/${j.repo.repo}`
+export const jobLabel = (j: JobInfo) => repoLabel(j.repo)
 
 let inFlight = false
 let again = false
@@ -132,7 +138,7 @@ export function handleEvent(e: Event) {
         store.dialog = { kind: 'conflicts', project: e.job.repo.project, repo: e.job.repo.repo }
       }
       if (e.result.type === 'error') {
-        store.notices.push(`${projectName(e.job.repo.project)}/${e.job.repo.repo}: ${e.result.message}`)
+        store.notices.push(`${repoLabel(e.job.repo)}: ${e.result.message}`)
       }
       notify(e.job, e.result)
       refresh()

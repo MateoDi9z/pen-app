@@ -22,6 +22,9 @@ fn yes() -> bool {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Repo {
     pub path: String,
+    /// Nombre para mostrar; sin él se muestra la ruta (p. ej. ".").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default)]
     pub steps: Vec<Step>,
     #[serde(default = "yes")]
@@ -146,7 +149,7 @@ mod tests {
             {"id":"q","name":"Q","drive_id":"main","dir":"Q"}]}"#;
         std::fs::write(t.path().join("config.json"), json).unwrap();
         let c = Config::load(t.path()).unwrap();
-        assert_eq!(c.projects[0].repos, vec![Repo { path: "r".into(), steps: vec![], steps_in_worktrees: true }]);
+        assert_eq!(c.projects[0].repos, vec![Repo { path: "r".into(), name: None, steps: vec![], steps_in_worktrees: true }]);
         assert_eq!(c.projects[0].logo, None);
         assert!(c.projects[1].repos.is_empty());
     }

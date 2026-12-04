@@ -5,7 +5,7 @@
   import Modal from './Modal.svelte'
   import StepsEditor from './StepsEditor.svelte'
 
-  type Item = { path: string; where: string; checked: boolean; steps: Step[]; wt: boolean }
+  type Item = { path: string; name: string; where: string; checked: boolean; steps: Step[]; wt: boolean }
 
   const view = store.view!
   const d = store.dialog
@@ -17,6 +17,7 @@
   let items = $state<Item[]>(
     (existing?.repos ?? []).map((r) => ({
       path: r.path,
+      name: r.name ?? '',
       where: r.location === 'mac' ? 'Mac' : r.location === 'drive' ? 'pendrive' : r.location === 'both' ? 'los dos' : 'no lo encuentro ahora',
       checked: true,
       steps: r.steps.map((s) => ({ ...s })),
@@ -68,7 +69,7 @@
         const where = f.on_mac && f.on_drive ? 'los dos' : f.on_mac ? 'Mac' : 'pendrive'
         const cur = next.find((i) => i.path === f.path)
         if (cur) cur.where = where
-        else next.push({ path: f.path, where, checked: true, steps: f.steps, wt: true })
+        else next.push({ path: f.path, name: '', where, checked: true, steps: f.steps, wt: true })
       }
       items = next
       error = ''
@@ -88,6 +89,7 @@
       saved = { name: name.trim(), dir: dir.trim() }
       const repos = items.filter((i) => i.checked).map((i) => ({
         path: i.path,
+        name: i.name.trim() || null,
         steps: i.steps.filter((s) => s.cmd.trim()).map((s) => ({ dir: s.dir.trim() || '.', cmd: s.cmd.trim() })),
         steps_in_worktrees: i.wt,
       }))
@@ -140,6 +142,9 @@
         <span class="grow">{it.path}</span>
         <span class="muted">{it.where}</span>
       </label>
+      {#if it.checked}
+        <input type="text" placeholder="Nombre (opcional, si no se muestra {it.path})" aria-label="Nombre de {it.path}" bind:value={it.name} />
+      {/if}
       {#if it.checked && id}
         <StepsEditor bind:steps={it.steps} bind:wt={it.wt} suggest={() => suggestSteps(id!, it.path)} />
       {/if}

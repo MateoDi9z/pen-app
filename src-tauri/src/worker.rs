@@ -398,7 +398,7 @@ mod tests {
                 logo: None,
                 drive_id: "main".into(),
                 dir: "P".into(),
-                repos: repos.iter().map(|r| Repo { path: r.to_string(), steps: vec![], steps_in_worktrees: false }).collect(),
+                repos: repos.iter().map(|r| Repo { path: r.to_string(), name: None, steps: vec![], steps_in_worktrees: false }).collect(),
             }],
         };
         let shared = Arc::new(Mutex::new(Shared { data_dir: data.clone(), config, state }));

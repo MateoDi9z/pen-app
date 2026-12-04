@@ -13,6 +13,7 @@
 
   const skey = $derived(`${side}:${project.id}`)
   const fits = (r: RepoView) => r.location === (side === 'mac' ? 'mac' : 'drive')
+  const label = (r: RepoView) => r.name ?? r.path
   const eligible = $derived(repos.filter(fits).map((r) => r.path))
   const marked = $derived(store.selection[skey] ?? [])
   const allMarked = $derived(eligible.length > 0 && eligible.every((p) => marked.includes(p)))
@@ -31,7 +32,7 @@
       for (const r of repos.filter((r) => paths.includes(r.path))) {
         const s = r.setup
         const msg = s.type === 'running' ? `Se va a cortar ${s.cmd}` : s.type === 'queued' ? 'Se va a cancelar la preparación' : ''
-        if (msg && !(await ask(`${r.path}: ${msg}`, { kind: 'warning' }))) return
+        if (msg && !(await ask(`${label(r)}: ${msg}`, { kind: 'warning' }))) return
       }
     }
     try {
@@ -100,14 +101,14 @@
     <div class="row">
       <label>
         <input type="checkbox" disabled={!fits(r)} checked={marked.includes(r.path)} onchange={() => toggle(r.path)} />
-        <span>{r.path}</span>
+        <span title={r.name ? r.path : undefined}>{label(r)}</span>
       </label>
       <span class="acts">
         {#if fits(r) || r.location === 'both'}
           <button
             class="link term"
             title="Abrir en Finder"
-            aria-label="Abrir {r.path} en Finder"
+            aria-label="Abrir {label(r)} en Finder"
             onclick={() => openIn(project.id, r.path, side === 'mac', true).catch(fail)}
           >
             <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
@@ -117,7 +118,7 @@
           <button
             class="link term"
             title="Abrir en Warp"
-            aria-label="Abrir {r.path} en Warp"
+            aria-label="Abrir {label(r)} en Warp"
             onclick={() => openIn(project.id, r.path, side === 'mac', false).catch(fail)}>&gt;_</button>
         {/if}
         {#if st.action}

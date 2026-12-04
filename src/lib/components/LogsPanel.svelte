@@ -8,7 +8,7 @@
     for (const p of store.view?.projects ?? [])
       for (const r of p.repos)
         if (r.location === 'mac' || r.location === 'both' || store.setupLines[`${p.id}/${r.path}`])
-          m.set(`${p.id}/${r.path}`, `${p.name}/${r.path}`)
+          m.set(`${p.id}/${r.path}`, `${p.name}/${r.name ?? r.path}`)
     for (const k of Object.keys(store.setupLines)) if (!m.has(k)) m.set(k, k)
     return [...m]
   })
