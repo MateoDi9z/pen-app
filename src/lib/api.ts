@@ -88,6 +88,8 @@ export const resolveBoth = (project: string, repo: string, keepMac: boolean) =>
 export const retrySetup = (project: string, repo: string) => invoke<void>('retry_setup', { project, repo })
 export const cancelSetup = (project: string, repo: string) => invoke<void>('cancel_setup', { project, repo })
 export const readLog = (project: string, repo: string) => invoke<string>('read_log', { project, repo })
+export const reposSize = (project: string, repos: string[], mac: boolean) =>
+  invoke<number>('repos_size', { project, repos, mac })
 export const openIn = (project: string, repo: string, mac: boolean, finder: boolean) =>
   invoke<void>('open_in', { project, repo, mac, finder })
 

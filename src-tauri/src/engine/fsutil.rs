@@ -10,6 +10,23 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// Lo que ocupan los archivos bajo `dir`, todo incluido (dependencias también). No sigue links;
+/// lo que no se puede leer no cuenta. Sin `dir`, 0.
+pub fn dir_size(dir: &Path) -> u64 {
+    let (mut total, mut stack) = (0, vec![dir.to_path_buf()]);
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            match e.metadata() {
+                Ok(m) if m.is_dir() => stack.push(e.path()),
+                Ok(m) if m.is_file() => total += m.len(),
+                _ => {}
+            }
+        }
+    }
+    total
+}
+
 /// Espacio libre que se deja de margen al traer un repo.
 pub const MARGIN: u64 = 1 << 30;
 
@@ -83,6 +100,15 @@ pub fn human_bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn dir_size_counts_nested_files_but_not_symlinks() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join("a/node_modules/x")).unwrap();
+        fs::write(t.path().join("a/f"), [0; 10]).unwrap();
+        fs::write(t.path().join("a/node_modules/x/g"), [0; 90]).unwrap();
+        std::os::unix::fs::symlink(t.path().join("a/f"), t.path().join("a/l")).unwrap();
+        assert_eq!(dir_size(&t.path().join("a")), 100);
+        assert_eq!(dir_size(&t.path().join("no")), 0);
+    }
     #[test] fn write_json_atomic_roundtrip_leaves_no_tmp() {
         let t = tempfile::tempdir().unwrap(); let f = t.path().join("s.json");
         write_json_atomic(&f, &vec![1, 2]).unwrap();

@@ -1,7 +1,9 @@
 <script lang="ts">
   import { convertFileSrc } from '@tauri-apps/api/core'
   import { ask } from '@tauri-apps/plugin-dialog'
-  import { cancelSetup, enqueue, openIn, retrySetup, type ProjectView, type RepoView } from '../api'
+  import { untrack } from 'svelte'
+  import { cancelSetup, enqueue, openIn, reposSize, retrySetup, type ProjectView, type RepoView } from '../api'
+  import { humanBytes } from '../format'
   import { keyOf, refresh, store } from '../store.svelte'
 
   let { project, side, repos, disabled }: {
@@ -19,6 +21,21 @@
   const allMarked = $derived(eligible.length > 0 && eligible.every((p) => marked.includes(p)))
   const initials = $derived(project.name.trim().slice(0, 2).toUpperCase())
   const hue = $derived([...project.name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 0))
+
+  // Peso de la carpeta con todo: se recalcula cuando un repo se mueve, se prepara o se limpia, o al tocarlo.
+  let size = $state<number | null>(null)
+  let seq = 0
+  function measure() {
+    const n = ++seq
+    reposSize(project.id, repos.map((r) => r.path), side === 'mac')
+      .then((b) => n === seq && (size = b))
+      .catch(() => n === seq && (size = null))
+  }
+  const sizeKey = $derived(`${disabled}|${repos.map((r) => `${r.path}:${r.location}:${r.setup.type}:${r.pending_clean}`).join('|')}`)
+  $effect(() => {
+    void sizeKey
+    untrack(measure)
+  })
 
   function toggle(path: string) {
     store.selection[skey] = marked.includes(path) ? marked.filter((p) => p !== path) : [...marked, path]
@@ -95,6 +112,11 @@
     {/if}
     <button class="link name" onclick={() => (store.dialog = { kind: 'project', id: project.id })}>{project.name}</button>
     <span class="muted">{repos.length} {repos.length === 1 ? 'repo' : 'repos'}</span>
+    {#if !(side === 'drive' && disabled)}
+      <button class="pill" title="Lo que ocupa {side === 'mac' ? 'en la Mac' : 'en el pendrive'}, con dependencias y todo. Tocá para recalcular." onclick={measure}>
+        {size == null ? '…' : humanBytes(size)}
+      </button>
+    {/if}
   </div>
   {#each repos as r (r.path)}
     {@const st = status(r)}
@@ -160,6 +182,7 @@
   .extra, .term { flex: none; }
   .term { font-family: ui-monospace, monospace; display: inline-flex; align-items: center; }
   .muted { color: var(--muted); }
+  .pill { flex: none; padding: 0 8px; border-radius: 999px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
   img, .logo { width: 24px; height: 24px; border-radius: 6px; flex: none; object-fit: cover; }
   .logo { display: grid; place-items: center; color: #fff; font-size: 11px; font-weight: 600; }
 </style>

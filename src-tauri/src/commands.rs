@@ -3,7 +3,7 @@
 use crate::config::{Config, Project, Repo, Step, slug};
 use crate::drive::{DriveStatus, drive_status};
 use crate::engine::{
-    Cancel, Excludes, RepoPaths, fsutil::{free_bytes, write_atomic}, git::linked_worktrees, guard,
+    Cancel, Excludes, RepoPaths, fsutil::{dir_size, free_bytes, write_atomic}, git::linked_worktrees, guard,
     paths::{check_rel, join_rel}, walk,
 };
 use crate::events::{Event, JobInfo, JobKind, RepoKey, Sink};
@@ -723,6 +723,19 @@ pub async fn open_in(core: Cx<'_>, project: String, repo: String, mac: bool, fin
             (false, true) => Err("No pude abrir Finder.".into()),
             (false, false) => Err("No pude abrir Warp. ¿Está instalado?".into()),
         }
+    })
+    .await
+}
+
+#[tauri::command]
+/// Lo que ocupan esos repos del proyecto en la Mac o en el pendrive, con dependencias y todo.
+pub async fn repos_size(core: Cx<'_>, project: String, repos: Vec<String>, mac: bool) -> Result<u64, String> {
+    blocking(core, move |c| {
+        let paths = {
+            let sh = lock(&c.shared);
+            repos.iter().map(|r| paths_of(&sh, &project, r)).collect::<Result<Vec<_>, _>>()?
+        };
+        Ok(paths.iter().map(|p| dir_size(if mac { &p.mac } else { &p.drive })).sum())
     })
     .await
 }
