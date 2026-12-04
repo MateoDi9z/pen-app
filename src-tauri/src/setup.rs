@@ -80,12 +80,14 @@ pub fn expand_steps(repo_dir: &Path, steps: &[Step], in_worktrees: bool, worktre
 }
 
 pub fn classify_failure(code: Option<i32>, tail: &str, cmd: &str) -> String {
-    const LOCKFILE: [&str; 5] = [
+    const LOCKFILE: [&str; 7] = [
         "ERR_PNPM_OUTDATED_LOCKFILE",
         "lockfile had changes, but lockfile is frozen",
         "Your lockfile needs to be updated",
         "can only install packages when your package.json and package-lock.json",
         "needs to be updated but --locked was passed",
+        "needs to be updated, but `--locked` was provided",
+        "would have been modified by this install",
     ];
     match code {
         Some(127) => format!(
@@ -471,6 +473,10 @@ mod tests {
             "No encontré `yarn`: instalalo o revisá tu PATH"
         );
         assert!(classify_failure(Some(1), "ERR_PNPM_OUTDATED_LOCKFILE", "pnpm i").contains("lockfile no coincide"));
+        let uv = "error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.";
+        assert!(classify_failure(Some(2), uv, "uv sync --locked").contains("lockfile no coincide"));
+        let berry = "YN0028: │ The lockfile would have been modified by this install, which is explicitly forbidden.";
+        assert!(classify_failure(Some(1), berry, "yarn install --immutable").contains("lockfile no coincide"));
         assert!(classify_failure(None, "", "x").contains("señal"));
     }
 

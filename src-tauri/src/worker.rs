@@ -247,7 +247,8 @@ impl Inner {
         match res {
             Ok(r) => r,
             Err(EngineError::Cancelled) => JobResult::Cancelled,
-            Err(EngineError::Io { .. }) if !cx.p.drive_root.is_dir() => match job.kind {
+            // Un git que falla porque el pendrive se fue es lo mismo que un error de E/S.
+            Err(EngineError::Io { .. } | EngineError::Git(_)) if !cx.p.drive_root.is_dir() => match job.kind {
                 JobKind::Bring => err("Se desconectó el pendrive. No se copió nada a la Mac.".into()),
                 JobKind::Return { .. } => err("Se desconectó el pendrive. Tu copia en la Mac está intacta: reintentá cuando lo conectes.".into()),
                 JobKind::Clean => JobResult::Cancelled,
