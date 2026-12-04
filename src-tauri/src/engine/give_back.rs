@@ -1,6 +1,6 @@
 use super::copy::{copy_all, full_fsync, remove_path, write_entry};
 use super::error::{IoCtx, Result, EngineError};
-use super::git::{linked_worktrees, repair_worktrees};
+use super::git::{linked_worktrees, relink_warning, repair_worktrees};
 use super::fsutil::{MARGIN, free_bytes, unique_name};
 use super::paths::{RepoPaths, guard};
 use super::progress::{Cancel, Phase, Progress, ProgressFn};
@@ -92,9 +92,12 @@ pub fn give_back(
 ) -> Result<ReturnOutcome> {
     drive_root_present(p)?;
     emit(progress, Phase::Scanning);
-    let mut mac = walk(&p.mac, ex, cancel)?.snapshot;
+    let mw = walk(&p.mac, ex, cancel)?;
+    refuse_unverified(&mw.unverified_dirs, base)?;
+    let mut mac = mw.snapshot;
     let drive = if p.drive.exists() {
         let w = walk(&p.drive, ex, cancel)?;
+        refuse_unverified(&w.unverified_dirs, base)?;
         for t in &w.stale_tmp {
             remove_path(&p.drive.join(t), &p.drive)?;
         }
@@ -158,8 +161,11 @@ pub fn give_back(
     full_fsync(&p.drive)?;
 
     emit(progress, Phase::Verifying);
-    let d2 = walk(&p.drive, ex, cancel)?.snapshot;
+    let dw = walk(&p.drive, ex, cancel)?;
     let m2 = walk(&p.mac, ex, cancel)?;
+    refuse_unverified(&dw.unverified_dirs, base)?;
+    refuse_unverified(&m2.unverified_dirs, base)?;
+    let d2 = dw.snapshot;
     let diff = diff_paths(&m2.snapshot, &d2);
     if !diff.is_empty() {
         return Err(EngineError::VerifyFailed(diff));
@@ -183,15 +189,26 @@ pub fn give_back(
     match linked_worktrees(&p.drive, &d2) {
         Ok(wts) => {
             if let Err(err) = repair_worktrees(&p.drive, &wts) {
-                warnings.push(format!(
-                    "No pude reparar los worktrees de {}: {err}. Corré `git worktree repair` en el repo antes de usarlos.",
-                    p.drive.display()
-                ));
+                warnings.push(relink_warning(&p.drive, &err, "traé el repo y volvé a devolverlo"));
             }
         }
         Err(err) => warnings.push(format!("No pude leer los worktrees de {}: {err}.", p.drive.display())),
     }
     Ok(ReturnOutcome::Done { warnings })
+}
+
+/// Una carpeta donde git falló pero que viajó al traer (está en `base`, o algo debajo) tenía algo
+/// versionado: sin git no se sabe qué comparar ahí, así que no se toca nada.
+fn refuse_unverified(unverified: &[String], base: &Snapshot) -> Result<()> {
+    let traveled: Vec<&str> = unverified
+        .iter()
+        .filter(|u| base.keys().any(|k| k == *u || k.strip_prefix(u.as_str()).is_some_and(|r| r.starts_with('/'))))
+        .map(String::as_str)
+        .collect();
+    if traveled.is_empty() {
+        return Ok(());
+    }
+    Err(EngineError::Git(format!("No pude consultar git en {}: no toco el pendrive ni libero la Mac.", traveled.join(", "))))
 }
 
 /// Qué cambió en `moved` respecto del recorrido `w`, sin git (los `.git` de los worktrees todavía
@@ -232,17 +249,27 @@ fn changed_since(moved: &Path, w: &WalkOutput, ex: &Excludes) -> Vec<String> {
 /// borraría del pendrive todo lo que le falta.
 fn failed_release(p: &RepoPaths, moved: &Path, mut diff: Vec<String>) -> EngineError {
     if fs::symlink_metadata(&p.mac).is_ok() {
-        let rescue = p.mac_root.join(".penapp/rescate").join(unique_name());
-        let aside = rescue.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::rename(&p.mac, &rescue));
-        diff.insert(0, match aside {
-            Ok(()) => format!("algo creó {} mientras se liberaba: quedó en {}", p.mac.display(), rescue.display()),
+        diff.insert(0, match to_rescue(p, &p.mac) {
+            Ok(r) => format!("algo creó {} mientras se liberaba: quedó en {}", p.mac.display(), r.display()),
             Err(e) => format!("no pude apartar {} ({e})", p.mac.display()),
         });
     }
     if let Err(e) = fs::rename(moved, &p.mac) {
-        diff.insert(0, format!("tu copia completa quedó en {} ({e})", moved.display()));
+        // La papelera se vacía sola: la copia completa no se puede quedar ahí.
+        diff.insert(0, match to_rescue(p, moved) {
+            Ok(r) => format!("no pude volver tu copia completa a {} ({e}): quedó en {}", p.mac.display(), r.display()),
+            Err(e2) => format!("tu copia completa quedó en {} ({e}; {e2})", moved.display()),
+        });
     }
     EngineError::VerifyFailed(diff)
+}
+
+/// Mueve `from` a `mac_root/.penapp/rescate/<único>`, que nada borra solo.
+fn to_rescue(p: &RepoPaths, from: &Path) -> std::io::Result<std::path::PathBuf> {
+    let dst = p.mac_root.join(".penapp/rescate").join(unique_name());
+    dst.parent().map_or(Ok(()), fs::create_dir_all)?;
+    fs::rename(from, &dst)?;
+    Ok(dst)
 }
 
 #[cfg(test)]
@@ -325,7 +352,7 @@ mod tests {
     use crate::engine::bring::bring;
     use crate::engine::error::EngineError;
     use crate::engine::progress::{Cancel, Phase};
-    use crate::engine::testutil::{env, git_out, noop_progress, repo_with_worktree, write, Env};
+    use crate::engine::testutil::{env, git_out, init_repo, noop_progress, repo_with_worktree, write, Env};
     use crate::engine::walk::{Excludes, walk};
     use std::{fs, os::unix::fs::PermissionsExt, sync::atomic::{AtomicBool, Ordering}};
 
@@ -512,6 +539,71 @@ mod tests {
         assert_eq!(rescued.len(), 1);
         assert_eq!(fs::read_to_string(rescued[0].join("target/debug/out")).unwrap(), "recreado");
         assert!(d.iter().any(|x| x.contains(&rescued[0].display().to_string())), "{d:?}");
+    }
+
+    /// Repo con `target/keep.txt` versionado (viaja aunque `target` esté en la lista), ya traído.
+    fn lent_with_tracked_target() -> (Env, Snapshot) {
+        let e = env("p", "r");
+        write(&e.paths.drive, "src.txt", "x");
+        write(&e.paths.drive, "target/keep.txt", "v1");
+        init_repo(&e.paths.drive);
+        let out = bring(&e.paths, &Excludes::default(), &noop_progress(), &Cancel::default()).unwrap();
+        assert!(out.snapshot.contains_key("target/keep.txt"));
+        (e, out.snapshot)
+    }
+
+    #[test]
+    fn return_refuses_when_git_fails_on_a_folder_that_traveled() {
+        let (e, base) = lent_with_tracked_target();
+        write(&e.paths.mac, "target/keep.txt", "v2 editado en la Mac");
+        let drive_index = fs::read(e.paths.drive.join(".git/index")).unwrap();
+        fs::write(e.paths.mac.join(".git/index"), "basura").unwrap(); // git falla solo en la Mac
+        let r = run(&e, &base, ConflictPolicy::Stop);
+        assert!(matches!(&r, Err(EngineError::Git(m)) if m.contains("target")), "{r:?}");
+        assert_eq!(fs::read_to_string(e.paths.mac.join("target/keep.txt")).unwrap(), "v2 editado en la Mac");
+        assert_eq!(fs::read_to_string(e.paths.drive.join("target/keep.txt")).unwrap(), "v1");
+        assert_eq!(fs::read(e.paths.drive.join(".git/index")).unwrap(), drive_index);
+    }
+
+    #[test]
+    fn return_refuses_release_when_git_fails_during_verification() {
+        let (e, base) = lent_with_tracked_target();
+        write(&e.paths.mac, "src.txt", "editado");
+        let done = AtomicBool::new(false);
+        let cb = |p: &crate::engine::progress::Progress| {
+            if p.phase == Phase::Verifying && !done.swap(true, Ordering::SeqCst) {
+                write(&e.paths.mac, "target/keep.txt", "v3 en la ventana");
+                // git deja de andar en los dos lados con el mismo índice: el recorrido no ve `target`
+                let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+                for side in [&e.paths.mac, &e.paths.drive] {
+                    let idx = side.join(".git/index");
+                    fs::write(&idx, "basura").unwrap();
+                    fs::File::options().write(true).open(&idx).unwrap().set_times(fs::FileTimes::new().set_modified(t)).unwrap();
+                }
+            }
+        };
+        let bk = e.paths.drive_root.join(".penapp/conflictos/t");
+        let r = give_back(&e.paths, &base, &Excludes::default(), ConflictPolicy::Stop, &bk, &cb, &Cancel::default());
+        assert!(matches!(&r, Err(EngineError::Git(m)) if m.contains("target")), "{r:?}");
+        assert_eq!(fs::read_to_string(e.paths.mac.join("target/keep.txt")).unwrap(), "v3 en la ventana");
+    }
+
+    #[test]
+    fn failed_rollback_moves_full_copy_to_rescue_not_trash() {
+        let (e, _base) = lent(&[("a.txt", "a")]);
+        let moved = e.paths.mac_root.join(".penapp/trash/x");
+        fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        fs::rename(&e.paths.mac, &moved).unwrap();
+        let parent = e.paths.mac.parent().unwrap().to_path_buf();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap(); // no se puede volver a M
+        let err = failed_release(&e.paths, &moved, vec!["a.txt".into()]);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let EngineError::VerifyFailed(d) = err else { panic!("{err:?}") };
+        assert!(!moved.exists());
+        let rescued: Vec<_> = fs::read_dir(e.paths.mac_root.join(".penapp/rescate")).unwrap().map(|x| x.unwrap().path()).collect();
+        assert_eq!(rescued.len(), 1);
+        assert_eq!(fs::read_to_string(rescued[0].join("a.txt")).unwrap(), "a");
+        assert!(d[0].contains(&rescued[0].display().to_string()), "{d:?}");
     }
 
     #[test]

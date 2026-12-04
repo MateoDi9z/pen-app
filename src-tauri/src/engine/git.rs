@@ -57,14 +57,20 @@ fn git_failed(out: &std::process::Output) -> EngineError {
 
 /// Reescribe los dos enlaces de cada worktree (rutas relativas a `repo`, dentro del repo) para que
 /// apunten a `repo`. No usa `git worktree repair`: ese también reescribe worktrees de afuera del repo.
-/// Sigue con los demás si uno falla y al final devuelve todos los errores juntos.
+/// Sigue con los demás si uno falla y al final devuelve todos los errores juntos (`<wt>: <motivo>`).
 pub fn repair_worktrees(repo: &Path, worktrees: &[String]) -> Result<()> {
     if worktrees.is_empty() || !repo.join(".git").is_dir() {
         return Ok(());
     }
     let errs: Vec<String> =
         worktrees.iter().filter_map(|wt| repair_one(repo, wt).err().map(|e| format!("{wt}: {e}"))).collect();
-    if errs.is_empty() { Ok(()) } else { Err(EngineError::Git(errs.join("; "))) }
+    if errs.is_empty() { Ok(()) } else { Err(EngineError::Invalid(errs.join("; "))) }
+}
+
+/// Aviso cuando no se pudo reescribir algún enlace. No sugiere `git worktree repair`: corrido en
+/// una copia, re-enlaza también los worktrees de afuera del repo.
+pub fn relink_warning(repo: &Path, err: &EngineError, fix: &str) -> String {
+    format!("No pude arreglar el enlace de estos worktrees de {}: {err}. No los uses así: {fix}.", repo.display())
 }
 
 fn repair_one(repo: &Path, wt: &str) -> Result<()> {
@@ -190,7 +196,7 @@ mod tests {
         write(&repo, ".worktrees/otro/.git", "gitdir: /x/.git/worktrees/otro\n");
         write(&repo, ".worktrees/wt/.git", "gitdir: /no/existe/.git/worktrees/wt\n");
         let r = repair_worktrees(&repo, &[".worktrees/otro".to_string(), ".worktrees/wt".to_string()]);
-        assert!(matches!(&r, Err(EngineError::Git(m)) if m.contains(".worktrees/otro")), "{r:?}");
+        assert!(matches!(&r, Err(EngineError::Invalid(m)) if m.contains(".worktrees/otro")), "{r:?}");
         assert_eq!(fs::read_to_string(repo.join(".worktrees/otro/.git")).unwrap(), "gitdir: /x/.git/worktrees/otro\n");
         assert_eq!(common_dir(&repo.join(".worktrees/wt")), repo.join(".git"));
     }

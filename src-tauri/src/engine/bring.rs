@@ -1,6 +1,6 @@
 use super::copy::{copy_all, remove_path};
 use super::error::{EngineError, IoCtx, Result};
-use super::git::{linked_worktrees, outside_worktrees, repair_worktrees};
+use super::git::{linked_worktrees, outside_worktrees, relink_warning, repair_worktrees};
 use super::fsutil::{MARGIN, free_bytes, unique_name};
 use super::paths::RepoPaths;
 use super::progress::{Cancel, Phase, Progress, ProgressFn};
@@ -57,10 +57,7 @@ pub fn bring(p: &RepoPaths, ex: &Excludes, progress: ProgressFn, cancel: &Cancel
     match linked_worktrees(&p.mac, &snap) {
         Ok(wts) => {
             if let Err(err) = repair_worktrees(&p.mac, &wts) {
-                warnings.push(format!(
-                    "No pude reparar los worktrees de {}: {err}. Corré `git worktree repair` en el repo antes de usarlos.",
-                    p.mac.display()
-                ));
+                warnings.push(relink_warning(&p.mac, &err, "devolvé el repo y volvé a traerlo"));
             }
         }
         Err(err) => warnings.push(format!("No pude leer los worktrees de {}: {err}.", p.mac.display())),
@@ -203,6 +200,16 @@ mod tests {
         // los enlaces de la Mac quedan arreglados (W1)
         let common = git_out(&e.paths.mac.join(".worktrees/wt"), &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
         assert_eq!(fs::canonicalize(common).unwrap(), fs::canonicalize(e.paths.mac.join(".git")).unwrap());
+    }
+
+    #[test]
+    fn bring_names_worktree_it_could_not_relink_without_suggesting_git_repair() {
+        let e = env("p", "r");
+        repo_with_worktree(&e.paths.drive);
+        write(&e.paths.drive, ".worktrees/otro/.git", "gitdir: /x/.git/worktrees/otro\n");
+        let out = bring(&e.paths, &Excludes::default(), &noop_progress(), &Cancel::default()).unwrap();
+        let w = out.warnings.iter().find(|w| w.contains(".worktrees/otro")).unwrap_or_else(|| panic!("{:?}", out.warnings));
+        assert!(w.contains("volvé a traerlo") && !w.contains("worktree repair"), "{w}");
     }
 
     #[test]
