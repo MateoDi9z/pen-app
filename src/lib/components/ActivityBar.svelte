@@ -22,7 +22,7 @@
   <div class="row">
     {#if job}
       <span class="what">
-        {a ? words[a.progress.phase] : 'Preparando'}
+        {job.kind === 'clean' ? words.cleaning : a ? words[a.progress.phase] : words.scanning}
         {projectName(job.repo.project)}/{job.repo.repo}{dir(job.kind)}
       </span>
       {#if a}

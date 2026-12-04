@@ -24,6 +24,8 @@
     })),
   )
   let createdHere = false
+  /** nombre y carpeta tal como están guardados */
+  let saved = { name: existing?.name ?? '', dir: existing?.dir ?? '' }
   let error = $state('')
   let busy = $state(false)
 
@@ -50,9 +52,15 @@
   async function scan() {
     busy = true
     try {
+      // se busca en la carpeta escrita, no en la guardada: primero se guarda si cambió
+      const want = { name: name.trim(), dir: dir.trim() }
       if (!id) {
-        id = await saveProject(null, name.trim(), dir.trim(), logo)
+        id = await saveProject(null, want.name, want.dir, logo)
         createdHere = true
+        saved = want
+      } else if (want.name !== saved.name || want.dir !== saved.dir) {
+        await saveProject(id, want.name, want.dir, null)
+        saved = want
       }
       const found = await scanProject(id)
       const next: Item[] = items.map((i) => ({ ...i, where: 'no lo encuentro ahora' }))
@@ -77,6 +85,7 @@
       const pid = await saveProject(id, name.trim(), dir.trim(), logo)
       id = pid
       createdHere = false
+      saved = { name: name.trim(), dir: dir.trim() }
       const repos = items.filter((i) => i.checked).map((i) => ({
         path: i.path,
         steps: i.steps.filter((s) => s.cmd.trim()).map((s) => ({ dir: s.dir.trim() || '.', cmd: s.cmd.trim() })),

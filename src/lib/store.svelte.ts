@@ -120,13 +120,14 @@ export function handleEvent(e: Event) {
       store.current = e.job
       sample = null
       store.activity = null
-      delete store.lastResult[keyOf(e.job.repo)]
+      // una limpieza no borra un "conflictos — resolver" pendiente del mismo repo
+      if (e.job.kind !== 'clean') delete store.lastResult[keyOf(e.job.repo)]
       break
     case 'job_finished':
       delete store.progress[e.job.id]
       if (store.current?.id === e.job.id) store.current = null
       if (store.activity?.job.id === e.job.id) store.activity = null
-      store.lastResult[keyOf(e.job.repo)] = e.result
+      if (e.job.kind !== 'clean') store.lastResult[keyOf(e.job.repo)] = e.result
       if (e.result.type === 'conflicts' && !store.dialog) {
         store.dialog = { kind: 'conflicts', project: e.job.repo.project, repo: e.job.repo.repo }
       }
