@@ -1,7 +1,7 @@
 <script lang="ts">
   import { convertFileSrc } from '@tauri-apps/api/core'
   import { ask } from '@tauri-apps/plugin-dialog'
-  import { enqueue, type ProjectView, type RepoView } from '../api'
+  import { cancelSetup, enqueue, retrySetup, type ProjectView, type RepoView } from '../api'
   import { keyOf, refresh, store } from '../store.svelte'
 
   let { project, side, repos, disabled }: {
@@ -43,7 +43,10 @@
     refresh()
   }
 
-  function status(r: RepoView): { text: string; title?: string; action?: () => void } {
+  type Act = { text: string; action: () => void }
+  const fail = (e: unknown) => store.notices.push(String(e))
+
+  function status(r: RepoView): { text: string; title?: string; action?: () => void; extra?: Act } {
     const key = keyOf({ project: project.id, repo: r.path })
     const cur = store.current
     if (cur && keyOf(cur.repo) === key) {
@@ -66,10 +69,16 @@
     if (last?.type === 'error') return { text: `falló: ${last.message}`, title: last.message }
     if (side === 'mac') {
       const s = r.setup
-      if (s.type === 'running') return { text: `preparando ${s.step}/${s.total} · ${s.cmd}` }
-      if (s.type === 'queued') return { text: 'preparación en cola' }
+      const cancel = { text: 'cancelar', action: () => cancelSetup(project.id, r.path).catch(fail) }
+      if (s.type === 'running') return { text: `preparando ${s.step}/${s.total} · ${s.cmd}`, extra: cancel }
+      if (s.type === 'queued') return { text: 'preparación en cola', extra: cancel }
       if (s.type === 'failed')
-        return { text: 'falló — ver log', title: s.message, action: () => (store.dialog = { kind: 'log', project: project.id, repo: r.path }) }
+        return {
+          text: 'falló — ver log',
+          title: s.message,
+          action: () => (store.dialog = { kind: 'log', project: project.id, repo: r.path }),
+          extra: { text: 'reintentar', action: () => retrySetup(project.id, r.path).catch(fail) },
+        }
       return { text: 'listo' }
     }
     return { text: '' }
@@ -93,11 +102,16 @@
         <input type="checkbox" disabled={!fits(r)} checked={marked.includes(r.path)} onchange={() => toggle(r.path)} />
         <span>{r.path}</span>
       </label>
-      {#if st.action}
-        <button class="link" title={st.title} onclick={st.action}>{st.text}</button>
-      {:else}
-        <span class="muted status" title={st.title}>{st.text}</span>
-      {/if}
+      <span class="acts">
+        {#if st.action}
+          <button class="link" title={st.title} onclick={st.action}>{st.text}</button>
+        {:else}
+          <span class="muted status" title={st.title}>{st.text}</span>
+        {/if}
+        {#if st.extra}
+          <button class="link extra" onclick={st.extra.action}>{st.extra.text}</button>
+        {/if}
+      </span>
     </div>
   {/each}
   <div class="foot">
@@ -123,7 +137,9 @@
   .row, .foot { justify-content: space-between; }
   .row label { min-width: 0; }
   .row label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .acts { display: flex; gap: 8px; min-width: 0; }
   .status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .extra { flex: none; }
   .muted { color: var(--muted); }
   img, .logo { width: 24px; height: 24px; border-radius: 6px; flex: none; object-fit: cover; }
   .logo { display: grid; place-items: center; color: #fff; font-size: 11px; font-weight: 600; }
