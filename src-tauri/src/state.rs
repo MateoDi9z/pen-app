@@ -208,7 +208,7 @@ mod tests {
         let cfg = Config {
             mac_root: mac.clone(),
             drives: vec![Drive { id: "main".into(), name: "D".into(), root: drive.clone() }],
-            excludes: Default::default(),
+            excludes: Default::default(), theme: Default::default(),
             projects: vec![Project { id: "p".into(), name: "P".into(), logo: None, drive_id: "main".into(), dir: "P".into(),
                 repos: vec![Repo { path: "r".into(), name: None, steps: vec![], steps_in_worktrees: false }] }],
         };

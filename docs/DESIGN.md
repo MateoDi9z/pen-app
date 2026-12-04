@@ -440,7 +440,7 @@ archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de
 ## 20. Persistencia
 
 En `~/Library/Application Support/<identifier>/`:
-- `config.json`: ajustes, discos, proyectos, repos y overrides de preparación.
+- `config.json`: ajustes (apariencia: `auto`/`light`/`dark`, por defecto `auto`), discos, proyectos, repos y overrides de preparación.
 - `state.json`: estado de cada repo.
 - `snapshots/<proyecto>/<repo>/snapshot.json`: fotos (el repo puede ser una ruta anidada o `.`).
 - `logos/`, `logs/<proyecto>/<repo>/setup.log`.

@@ -49,6 +49,9 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir)?;
             let mut notices = Vec::new();
             let config: Config = load_or_quarantine(&data_dir, "config.json", "la config", Config::load, &mut notices);
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.set_theme(commands::native_theme(config.theme)); // cosmético: si falla, queda el del sistema
+            }
             let mut state: State = load_or_quarantine(&data_dir, "state.json", "el estado", State::load, &mut notices);
             notices.extend(reconcile(&config, &mut state, &data_dir, true));
             if let Err(e) = state.save(&data_dir) {
@@ -70,6 +73,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_view,
             commands::save_settings,
+            commands::set_theme,
             commands::save_project,
             commands::remove_project,
             commands::scan_project,
