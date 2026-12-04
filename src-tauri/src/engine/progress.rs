@@ -25,6 +25,8 @@ pub enum Phase {
     Verifying,
     Finishing,
     Cleaning,
+    /// Borrando la copia de la Mac después de devolver.
+    Deleting,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

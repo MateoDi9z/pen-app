@@ -3,9 +3,10 @@
   import { humanBytes } from '../format'
   import { jobLabel, store } from '../store.svelte'
 
-  const words = { scanning: 'Revisando', copying: 'Copiando', verifying: 'Verificando', finishing: 'Terminando', cleaning: 'Limpiando pendrive' }
+  const words = { scanning: 'Revisando', copying: 'Copiando', verifying: 'Verificando', finishing: 'Terminando', cleaning: 'Limpiando pendrive', deleting: 'Borrando' }
   const a = $derived(store.activity)
   const job = $derived(a?.job ?? store.current)
+  const deleting = $derived(a?.progress.phase === 'deleting')
 
   function eta(s: number) {
     if (s < 1) return '< 1 s'
@@ -22,10 +23,16 @@
   <div class="row">
     {#if job}
       <span class="what">
-        {job.kind === 'clean' ? words.cleaning : a ? words[a.progress.phase] : words.scanning}
-        {jobLabel(job)}{dir(job.kind)}
+        {#if deleting}
+          Borrando {jobLabel(job)} de la Mac
+        {:else}
+          {job.kind === 'clean' ? words.cleaning : a ? words[a.progress.phase] : words.scanning}
+          {jobLabel(job)}{dir(job.kind)}
+        {/if}
       </span>
-      {#if a}
+      {#if deleting}
+        <progress></progress>
+      {:else if a}
         <progress max={a.progress.bytes_total || 1} value={a.progress.bytes_done}></progress>
         <span class="muted nums">
           {humanBytes(a.progress.bytes_done)} / {humanBytes(a.progress.bytes_total)}

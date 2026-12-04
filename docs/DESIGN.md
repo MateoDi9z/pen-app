@@ -218,8 +218,10 @@ archivo → tamaño + mtime + permisos; symlink → destino; carpeta → existe.
      borra solo) y vuelve la copia completa: devolver después una copia parcial borraría del
      pendrive todo lo que le falta. Si la copia no puede volver a `M`, va a `rescate/` (nunca se
      queda en la papelera, que se vacía sola).
-   - Si coincide: marcar `EnPendrive`, borrar la foto y borrar `trash/<uuid>` en segundo plano (la
-     papelera solo se vacía después de un devolver exitoso o al arrancar).
+   - Si coincide: marcar `EnPendrive`, borrar la foto y vaciar la papelera **dentro del mismo job**
+     (fase "borrando de la Mac"; así ningún otro devolver la usa mientras se vacía). Al terminar
+     avisa "✓ … volvió al pendrive y se borró de la Mac", o qué quedó sin borrar (se reintenta en
+     el próximo devolver). La papelera solo se vacía después de un devolver exitoso o al arrancar.
 9. **Worktrees:** reescribir los enlaces en `D` (§13).
 
 Si se desconecta el pendrive a mitad: se aborta, el repo sigue `EnMac` y la copia de la Mac está
@@ -342,6 +344,8 @@ archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de
 - Sin pendrive: la columna derecha se ve deshabilitada con el aviso; lo que está en la Mac sigue
   visible y usable; los botones de mover quedan deshabilitados con el motivo.
 - Desconexión a mitad de copia: los errores de E/S abortan rápido con mensaje claro (§10).
+- Botón **Expulsar** en la barra de arriba: `diskutil eject /Volumes/<disco>` (como Finder). Se
+  niega si la cola tiene traslados o limpiezas; si algo usa el disco, muestra el error de diskutil.
 
 ## 15. Espacio libre
 

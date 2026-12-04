@@ -727,6 +727,40 @@ pub async fn open_in(core: Cx<'_>, project: String, repo: String, mac: bool, fin
     .await
 }
 
+/// `/Volumes/<disco>` que contiene `root`; `None` si no está en un disco externo.
+fn volume_of(root: &Path) -> Option<PathBuf> {
+    let mut c = root.components();
+    match (c.next(), c.next(), c.next()) {
+        (Some(Component::RootDir), Some(Component::Normal(v)), Some(Component::Normal(name))) if v == "Volumes" => {
+            Some(Path::new("/Volumes").join(name))
+        }
+        _ => None,
+    }
+}
+
+#[tauri::command]
+/// Expulsa el disco del pendrive (como Finder), si la cola no lo está usando.
+pub async fn eject_drive(core: Cx<'_>) -> Result<(), String> {
+    blocking(core, |c| {
+        if !c.worker.queue().is_empty() {
+            return Err("Hay traslados o limpiezas en curso: esperá a que terminen para expulsar.".into());
+        }
+        let root = lock(&c.shared).config.drives.first().map(|d| d.root.clone()).ok_or("No hay ningún disco configurado.")?;
+        let vol = volume_of(&root).ok_or_else(|| format!("{} no está en un disco externo.", root.display()))?;
+        let out = std::process::Command::new("/usr/sbin/diskutil")
+            .arg("eject")
+            .arg(&vol)
+            .output()
+            .map_err(|e| format!("No pude correr diskutil: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let why = [&out.stderr, &out.stdout].map(|b| String::from_utf8_lossy(b).trim().to_string()).into_iter().find(|t| !t.is_empty()).unwrap_or_default();
+        Err(format!("No pude expulsar {} ({why}). ¿Hay una terminal, un editor o Finder abiertos ahí?", vol.display()))
+    })
+    .await
+}
+
 #[tauri::command]
 /// Lo que ocupan esos repos del proyecto en la Mac o en el pendrive, con dependencias y todo.
 pub async fn repos_size(core: Cx<'_>, project: String, repos: Vec<String>, mac: bool) -> Result<u64, String> {
@@ -905,6 +939,12 @@ mod tests {
         assert_eq!(do_save_project(&mut sh, &[], None, "r3al".into(), "r3al".into(), None).unwrap_err(), "Esa carpeta ya la usa R3AL.");
         assert!(do_save_project(&mut sh, &[], None, "x".into(), "p/R".into(), None).is_err());
         assert!(do_save_project(&mut sh, &[], None, "x".into(), ".PENAPP".into(), None).is_err());
+    }
+    #[test] fn volume_of_takes_the_disk_under_volumes() {
+        assert_eq!(volume_of(Path::new("/Volumes/Mi Disco/pruebas/x")), Some(PathBuf::from("/Volumes/Mi Disco")));
+        assert_eq!(volume_of(Path::new("/Volumes/Mi Disco")), Some(PathBuf::from("/Volumes/Mi Disco")));
+        assert_eq!(volume_of(Path::new("/Volumes")), None);
+        assert_eq!(volume_of(Path::new("/Users/x/Volumes/y")), None);
     }
     #[test] fn set_repos_trims_names_and_drops_blank_ones() {
         let f = fx(None);

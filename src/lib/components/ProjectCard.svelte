@@ -77,6 +77,7 @@
         return { text: `copiando ${p.bytes_total ? Math.floor((p.bytes_done / p.bytes_total) * 100) : 0} %` }
       if (p.phase === 'verifying') return { text: 'verificando…' }
       if (p.phase === 'cleaning') return { text: 'limpiando pendrive' }
+      if (p.phase === 'deleting') return { text: 'borrando de la Mac…' }
       return { text: 'terminando…' }
     }
     if (store.queue.some((j) => j.kind !== 'clean' && keyOf(j.repo) === key)) return { text: 'en cola' }

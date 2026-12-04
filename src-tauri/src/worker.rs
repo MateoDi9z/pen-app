@@ -51,6 +51,8 @@ struct Ctx {
     p: RepoPaths,
     ex: engine::Excludes,
     drive_name: String,
+    /// "Proyecto/repo" para los avisos.
+    label: String,
     repo: Repo,
     stored: Option<RepoState>,
     data_dir: PathBuf,
@@ -203,6 +205,7 @@ impl Inner {
             p,
             ex: c.excludes.clone(),
             drive_name: drive.name.clone(),
+            label: format!("{}/{}", project.map_or(&key.project, |x| &x.name), repo.name.as_deref().unwrap_or(&repo.path)),
             repo: repo.clone(),
             stored: sh.state.repos.get(&repo_key(&key.project, &key.repo)).cloned(),
             data_dir: sh.data_dir.clone(),
@@ -330,10 +333,17 @@ impl Inner {
                 for w in warnings {
                     self.notice(w);
                 }
-                let root = cx.p.mac_root.clone();
-                std::thread::spawn(move || {
-                    let _ = engine::purge_dir_contents(&root.join(".penapp").join("trash"), &root);
-                });
+                // En el mismo hilo de la cola: ningún otro devolver usa la papelera mientras se vacía.
+                let trash = cx.p.mac_root.join(".penapp").join("trash");
+                progress(&Progress { phase: Phase::Deleting, files_done: 0, files_total: 0, bytes_done: 0, bytes_total: 0 });
+                match engine::purge_dir_contents(&trash, &cx.p.mac_root) {
+                    Ok(()) => self.notice(format!("✓ {}: volvió al pendrive y se borró de la Mac.", cx.label)),
+                    Err(e) => self.notice(format!(
+                        "{} volvió al pendrive, pero no pude borrar todo de la Mac ({e}). Quedó en {}: se vuelve a intentar en la próxima devolución.",
+                        cx.label,
+                        trash.display()
+                    )),
+                }
                 Ok(JobResult::Ok)
             }
         }
@@ -468,6 +478,12 @@ mod tests {
         assert_eq!(std::fs::read_to_string(t.drive.join("core/a.txt")).unwrap(), "editado");
         assert!(!t.mac.join("core").exists());
         assert!(!t.data.join("snapshots/p/core/snapshot.json").exists());
+        // la papelera se vacía antes de terminar el job, y se avisa
+        let trash = t.mac.parent().unwrap().join(".penapp/trash");
+        assert_eq!(std::fs::read_dir(&trash).unwrap().count(), 0);
+        let ev = t.sink.events();
+        assert!(ev.iter().any(|e| matches!(e, Event::Progress { progress, .. } if progress.phase == engine::Phase::Deleting)));
+        assert!(ev.iter().any(|e| matches!(e, Event::Notice { message } if message == "✓ P/core: volvió al pendrive y se borró de la Mac.")), "{ev:?}");
     }
 
     #[test]

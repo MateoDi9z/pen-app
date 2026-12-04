@@ -84,6 +84,7 @@ pub fn run() {
             commands::read_log,
             commands::open_in,
             commands::repos_size,
+            commands::eject_drive,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
