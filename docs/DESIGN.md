@@ -125,6 +125,9 @@ compilar esta app, no a los proyectos del usuario.
 con color) y carpeta. La app escanea la carpeta en los dos lados (profundidad ≤ 4, sin entrar a
 carpetas excluidas ni dentro de un repo ya encontrado) y propone los repos encontrados; el usuario
 marca cuáles. Botón "volver a escanear" para sumar repos nuevos de cualquiera de los dos lados.
+También se puede pegar la URL de un repo y elegir dónde clonarlo (pendrive o Mac): corre
+`git clone` con el PATH del shell dentro de la carpeta del proyecto (sin pedir contraseña: si hace
+falta, falla con el error de git) y vuelve a escanear. Clonado en la Mac no corre la preparación.
 
 ## 8. Estados de un repo
 

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { ask, open } from '@tauri-apps/plugin-dialog'
-  import { removeProject, saveProject, scanProject, setRepos, suggestSteps, type Step } from '../api'
+  import { cloneRepo, removeProject, saveProject, scanProject, setRepos, suggestSteps, type Step } from '../api'
   import { refresh, store } from '../store.svelte'
   import Modal from './Modal.svelte'
   import StepsEditor from './StepsEditor.svelte'
@@ -29,6 +29,9 @@
   let saved = { name: existing?.name ?? '', dir: existing?.dir ?? '' }
   let error = $state('')
   let busy = $state(false)
+  let url = $state('')
+  let cloneMac = $state(view.drive.status !== 'connected')
+  let cloning = $state(false)
 
   const rel = (p: string, root: string) => {
     const r = root.replace(/\/+$/, '')
@@ -50,20 +53,38 @@
     if (typeof p === 'string') logo = p
   }
 
+  // se busca (o clona) en la carpeta escrita, no en la guardada: primero se guarda si cambió
+  async function ensureSaved(): Promise<string> {
+    const want = { name: name.trim(), dir: dir.trim() }
+    if (!id) {
+      id = await saveProject(null, want.name, want.dir, logo)
+      createdHere = true
+      saved = want
+    } else if (want.name !== saved.name || want.dir !== saved.dir) {
+      await saveProject(id, want.name, want.dir, null)
+      saved = want
+    }
+    return id
+  }
+
+  async function clone() {
+    busy = cloning = true
+    try {
+      await cloneRepo(await ensureSaved(), url.trim(), cloneMac)
+      url = ''
+    } catch (e) {
+      error = String(e)
+      return
+    } finally {
+      busy = cloning = false
+    }
+    await scan()
+  }
+
   async function scan() {
     busy = true
     try {
-      // se busca en la carpeta escrita, no en la guardada: primero se guarda si cambió
-      const want = { name: name.trim(), dir: dir.trim() }
-      if (!id) {
-        id = await saveProject(null, want.name, want.dir, logo)
-        createdHere = true
-        saved = want
-      } else if (want.name !== saved.name || want.dir !== saved.dir) {
-        await saveProject(id, want.name, want.dir, null)
-        saved = want
-      }
-      const found = await scanProject(id)
+      const found = await scanProject(await ensureSaved())
       const next: Item[] = items.map((i) => ({ ...i, where: 'no lo encuentro ahora' }))
       for (const f of found) {
         const where = f.on_mac && f.on_drive ? 'los dos' : f.on_mac ? 'Mac' : 'pendrive'
@@ -134,6 +155,14 @@
   <div class="field">
     <strong class="grow">Repos</strong>
     <button disabled={busy || !name.trim() || !dir.trim()} onclick={scan}>Buscar repos</button>
+  </div>
+  <div class="field">
+    <input type="text" placeholder="URL de git para clonar" aria-label="URL de git para clonar" bind:value={url} />
+    <select aria-label="Dónde clonar" bind:value={cloneMac}>
+      <option value={false} disabled={view.drive.status !== 'connected'}>en el pendrive</option>
+      <option value={true}>en la Mac</option>
+    </select>
+    <button disabled={busy || !name.trim() || !dir.trim() || !url.trim()} onclick={clone}>{cloning ? 'Clonando…' : 'Clonar'}</button>
   </div>
   {#each items as it (it.path)}
     <div class="repo">
