@@ -1,7 +1,7 @@
 <script lang="ts">
   import { convertFileSrc } from '@tauri-apps/api/core'
   import { ask } from '@tauri-apps/plugin-dialog'
-  import { cancelSetup, enqueue, openTerminal, retrySetup, type ProjectView, type RepoView } from '../api'
+  import { cancelSetup, enqueue, openIn, retrySetup, type ProjectView, type RepoView } from '../api'
   import { keyOf, refresh, store } from '../store.svelte'
 
   let { project, side, repos, disabled }: {
@@ -106,9 +106,19 @@
         {#if fits(r) || r.location === 'both'}
           <button
             class="link term"
+            title="Abrir en Finder"
+            aria-label="Abrir {r.path} en Finder"
+            onclick={() => openIn(project.id, r.path, side === 'mac', true).catch(fail)}
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M1.5 3.5h4l1.5 1.5h7.5v8h-13z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <button
+            class="link term"
             title="Abrir en Warp"
             aria-label="Abrir {r.path} en Warp"
-            onclick={() => openTerminal(project.id, r.path, side === 'mac').catch(fail)}>&gt;_</button>
+            onclick={() => openIn(project.id, r.path, side === 'mac', false).catch(fail)}>&gt;_</button>
         {/if}
         {#if st.action}
           <button class="link" title={st.title} onclick={st.action}>{st.text}</button>
@@ -147,7 +157,7 @@
   .acts { display: flex; gap: 8px; min-width: 0; }
   .status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .extra, .term { flex: none; }
-  .term { font-family: ui-monospace, monospace; }
+  .term { font-family: ui-monospace, monospace; display: inline-flex; align-items: center; }
   .muted { color: var(--muted); }
   img, .logo { width: 24px; height: 24px; border-radius: 6px; flex: none; object-fit: cover; }
   .logo { display: grid; place-items: center; color: #fff; font-size: 11px; font-weight: 600; }

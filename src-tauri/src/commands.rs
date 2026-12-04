@@ -704,15 +704,21 @@ pub async fn read_log(core: Cx<'_>, project: String, repo: String) -> Result<Str
 }
 
 #[tauri::command]
-pub async fn open_terminal(core: Cx<'_>, project: String, repo: String, mac: bool) -> Result<(), String> {
+/// Abre la carpeta del repo (de la Mac o del pendrive) en Finder o en una pestaña de Warp.
+pub async fn open_in(core: Cx<'_>, project: String, repo: String, mac: bool, finder: bool) -> Result<(), String> {
     blocking(core, move |c| {
         let p = paths_of(&lock(&c.shared), &project, &repo)?;
         let dir = if mac { p.mac } else { p.drive };
         if !dir.is_dir() {
             return Err(format!("No encuentro {}.", dir.display()));
         }
-        let ok = std::process::Command::new("/usr/bin/open").arg(warp_url(&dir)).status().is_ok_and(|st| st.success());
-        if ok { Ok(()) } else { Err("No pude abrir Warp. ¿Está instalado?".into()) }
+        let arg = if finder { dir.into_os_string() } else { warp_url(&dir).into() };
+        let ok = std::process::Command::new("/usr/bin/open").arg(arg).status().is_ok_and(|st| st.success());
+        match (ok, finder) {
+            (true, _) => Ok(()),
+            (false, true) => Err("No pude abrir Finder.".into()),
+            (false, false) => Err("No pude abrir Warp. ¿Está instalado?".into()),
+        }
     })
     .await
 }
