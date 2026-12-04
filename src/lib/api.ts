@@ -90,6 +90,7 @@ export const retrySetup = (project: string, repo: string) => invoke<void>('retry
 export const cancelSetup = (project: string, repo: string) => invoke<void>('cancel_setup', { project, repo })
 export const readLog = (project: string, repo: string) => invoke<string>('read_log', { project, repo })
 export const updateApp = () => invoke<void>('update_app')
+export const checkUpdate = () => invoke<string | null>('check_update')
 export const ejectDrive = () => invoke<void>('eject_drive')
 export type Holder = { pid: number; name: string; path: string | null }
 export const driveHolders = () => invoke<Holder[]>('drive_holders')
