@@ -115,7 +115,10 @@ pub fn reconcile(cfg: &Config, st: &mut State, data_dir: &Path, purge_staging: b
             st.repos.insert(key, RepoState { location: loc, pending_clean });
         }
     }
-    let gone: Vec<String> = st.repos.keys().filter(|k| !keep.contains(*k)).cloned().collect();
+    // Un repo prestado se conserva aunque falte en la config (ej. una config dañada que se apartó):
+    // su foto es la única base para detectar conflictos al devolverlo.
+    let gone: Vec<String> =
+        st.repos.iter().filter(|(k, r)| !keep.contains(*k) && r.location != Location::Mac).map(|(k, _)| k.clone()).collect();
     for key in gone {
         st.repos.remove(&key);
         // la clave es "<project_id>/<repo_path>"; el id nunca lleva "/"
@@ -216,10 +219,23 @@ mod tests {
         assert_eq!(st.repos[&repo_key("p", "r")].location, Location::Drive);
         assert!(load_snapshot(&f.data, "p", "r").unwrap().is_empty());
     }
+    #[test] fn reconcile_keeps_lent_repos_missing_from_config() {
+        let f = fx();
+        let mut st = st_with(Location::Mac);
+        save_snapshot(&f.data, "p", "r", &snap(1)).unwrap();
+        st.repos.insert(repo_key("gone", "x"), RepoState { location: Location::Drive, pending_clean: vec![] });
+        save_snapshot(&f.data, "gone", "x", &snap(2)).unwrap();
+        let empty = Config { projects: vec![], ..f.cfg.clone() };
+        reconcile(&empty, &mut st, &f.data, true);
+        assert_eq!(st.repos[&repo_key("p", "r")], RepoState { location: Location::Mac, pending_clean: vec!["x".into()] });
+        assert_eq!(load_snapshot(&f.data, "p", "r").unwrap(), snap(1));
+        assert!(!st.repos.contains_key(&repo_key("gone", "x")));
+        assert!(load_snapshot(&f.data, "gone", "x").unwrap().is_empty());
+    }
     #[test] fn reconcile_drops_removed_repos_and_their_snapshots() {
         let f = fx();
         let mut st = st_with(Location::Mac);
-        st.repos.insert(repo_key("gone", "x/y"), RepoState { location: Location::Mac, pending_clean: vec![] });
+        st.repos.insert(repo_key("gone", "x/y"), RepoState { location: Location::Both, pending_clean: vec![] });
         save_snapshot(&f.data, "gone", "x/y", &snap(1)).unwrap();
         let w = reconcile(&f.cfg, &mut st, &f.data, true);
         assert!(w.is_empty(), "{w:?}");

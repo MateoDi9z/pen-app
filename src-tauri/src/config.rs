@@ -15,10 +15,16 @@ pub struct Step {
     pub cmd: String,
 }
 
+fn yes() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Repo {
     pub path: String,
+    #[serde(default)]
     pub steps: Vec<Step>,
+    #[serde(default = "yes")]
     pub steps_in_worktrees: bool,
 }
 
@@ -26,9 +32,11 @@ pub struct Repo {
 pub struct Project {
     pub id: String,
     pub name: String,
+    #[serde(default)]
     pub logo: Option<String>,
     pub drive_id: String,
     pub dir: String,
+    #[serde(default)]
     pub repos: Vec<Repo>,
 }
 
@@ -130,6 +138,17 @@ mod tests {
         let c = Config::load(t.path()).unwrap();
         assert_eq!(c.mac_root, Path::new("/m"));
         assert_eq!(c.drives.len(), 1);
+    }
+    #[test] fn config_partial_projects_and_repos_load_with_defaults() {
+        let t = tempfile::tempdir().unwrap();
+        let json = r#"{"projects":[
+            {"id":"p","name":"P","drive_id":"main","dir":"P","repos":[{"path":"r"}]},
+            {"id":"q","name":"Q","drive_id":"main","dir":"Q"}]}"#;
+        std::fs::write(t.path().join("config.json"), json).unwrap();
+        let c = Config::load(t.path()).unwrap();
+        assert_eq!(c.projects[0].repos, vec![Repo { path: "r".into(), steps: vec![], steps_in_worktrees: true }]);
+        assert_eq!(c.projects[0].logo, None);
+        assert!(c.projects[1].repos.is_empty());
     }
     #[test] fn slug_normalizes() {
         assert_eq!(slug("Lemipay App!"), "lemipay-app");
