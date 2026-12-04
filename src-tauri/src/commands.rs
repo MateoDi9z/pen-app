@@ -178,20 +178,26 @@ fn check_excludes(ex: &Excludes) -> Result<(), String> {
         if x.is_empty() || x == "." || x == ".." || x.contains('/') {
             return Err(format!("No se puede excluir `{x}`: tiene que ser un nombre solo, sin `/`."));
         }
-    }
-    for x in &ex.dirs {
-        match x.as_str() {
-            ".git" => return Err("No se puede excluir `.git`: es la historia del repo y se borraría del pendrive.".into()),
-            ".penapp" => return Err("No se puede excluir `.penapp`: es la carpeta de PENAPP.".into()),
-            _ => {}
+        if x == ".git" {
+            // carpeta: la historia del repo (se borraría del pendrive); archivo: el enlace de un worktree o submódulo
+            return Err("No se puede excluir `.git`: es de git (la historia del repo o el enlace de un worktree).".into());
         }
+    }
+    if ex.dirs.iter().any(|x| x == ".penapp") {
+        return Err("No se puede excluir `.penapp`: es la carpeta de PENAPP.".into());
     }
     Ok(())
 }
 
-/// Componentes de rutas relativas unidas, sin vacíos ni `.`.
+/// Componentes de rutas relativas unidas, sin vacíos ni `.`, en minúsculas: APFS y exFAT no
+/// distinguen mayúsculas, así que `r3al` y `R3AL` son la misma carpeta.
 fn comps(parts: &[&str]) -> Vec<String> {
-    parts.iter().flat_map(|p| p.split('/')).filter(|c| !c.is_empty() && *c != ".").map(String::from).collect()
+    parts.iter().flat_map(|p| p.split('/')).filter(|c| !c.is_empty() && *c != ".").map(str::to_lowercase).collect()
+}
+
+/// Componentes de una ruta absoluta en minúsculas (ver `comps`).
+fn lower(p: &Path) -> Vec<String> {
+    p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect()
 }
 
 /// Ninguna carpeta de proyecto o de repo puede ser igual a otra ni estar dentro de otra (salvo los
@@ -223,10 +229,11 @@ fn check_layout(cfg: &Config, changed: &str) -> Result<(), String> {
 
 /// Un repo prestado (en la Mac) cuya copia es `mac`, la contiene o está dentro de ella.
 fn lent_overlapping(sh: &Shared, mac: &Path) -> Option<String> {
+    let mac = lower(mac);
     sh.config.projects.iter().flat_map(|p| p.repos.iter().map(move |r| (p, r))).find_map(|(p, r)| {
         let lent = sh.state.repos.get(&repo_key(&p.id, &r.path))?.location == Location::Mac;
-        let m = sh.config.repo_paths(&p.id, &r.path).ok()?.mac;
-        (lent && (m.starts_with(mac) || mac.starts_with(&m))).then(|| format!("{}/{}", p.name, r.path))
+        let m = lower(&sh.config.repo_paths(&p.id, &r.path).ok()?.mac);
+        (lent && (m.starts_with(&mac) || mac.starts_with(&m))).then(|| format!("{}/{}", p.name, r.path))
     })
 }
 
@@ -797,9 +804,9 @@ mod tests {
         let f = fx(None);
         let (mac, drive) = roots(&f);
         let mut sh = f.m.lock().unwrap();
-        let bad: [(&[&str], &[&str]); 10] = [
+        let bad: [(&[&str], &[&str]); 11] = [
             (&[".git"], &[]), (&[".penapp"], &[]), (&["a/b"], &[]), (&[""], &[]), (&["."], &[]), (&[".."], &[]),
-            (&[], &["x/y"]), (&[], &[""]), (&[], &["."]), (&[], &[".."]),
+            (&[], &["x/y"]), (&[], &[""]), (&[], &["."]), (&[], &[".."]), (&[], &[".git"]),
         ];
         for (d, fl) in bad {
             let e = do_save_settings(&mut sh, &[], mac.clone(), "D".into(), drive.clone(), ex(d, fl)).unwrap_err();
@@ -839,6 +846,11 @@ mod tests {
         assert!(do_save_project(&mut sh, &[], Some("p".into()), "P".into(), "Pa/P".into(), None).is_err());
         do_save_project(&mut sh, &[], Some("p".into()), "Otro nombre".into(), "P".into(), None).unwrap();
         assert_eq!(sh.config.projects.len(), 2);
+        // APFS y exFAT no distinguen mayúsculas: `r3al` es la misma carpeta que `R3AL`
+        do_save_project(&mut sh, &[], None, "R3AL".into(), "R3AL".into(), None).unwrap();
+        assert_eq!(do_save_project(&mut sh, &[], None, "r3al".into(), "r3al".into(), None).unwrap_err(), "Esa carpeta ya la usa R3AL.");
+        assert!(do_save_project(&mut sh, &[], None, "x".into(), "p/R".into(), None).is_err());
+        assert!(do_save_project(&mut sh, &[], None, "x".into(), ".PENAPP".into(), None).is_err());
     }
     #[test] fn set_repos_rejects_nested_repo_paths() {
         let f = fx(None);
@@ -871,6 +883,23 @@ mod tests {
         assert!(e.contains("Q/."), "{e}");
         assert!(f.mac.join("P/r").exists());
         assert_eq!(f.m.lock().unwrap().state.repos[&repo_key("p", "r")].location, Location::Both);
+    }
+    #[test] fn resolve_both_refuses_lent_copy_differing_only_in_case() {
+        let f = fx(Some(Location::Both));
+        fs::create_dir_all(f.drive.join("P/r")).unwrap();
+        {
+            let mut sh = f.m.lock().unwrap();
+            sh.config.projects.push(Project { id: "q".into(), name: "Q".into(), logo: None, drive_id: "main".into(), dir: "p".into(),
+                repos: vec![Repo { path: "R".into(), steps: vec![], steps_in_worktrees: false }] });
+            sh.state.repos.insert(repo_key("q", "R"), RepoState { location: Location::Mac, pending_clean: vec![] });
+        }
+        // primero sin la carpeta de la Mac: aunque faltara el chequeo, nada llega a la Papelera
+        let e = do_resolve_both(&f.m, &[], "p", "r", false).unwrap_err();
+        assert!(e.contains("Q/R"), "{e}");
+        fs::create_dir_all(f.mac.join("P/r")).unwrap();
+        let e = do_resolve_both(&f.m, &[], "p", "r", false).unwrap_err();
+        assert!(e.contains("Q/R"), "{e}");
+        assert!(f.mac.join("P/r").exists());
     }
     #[test] fn retry_setup_refused_while_repo_has_a_transfer() {
         let k = RepoKey { project: "p".into(), repo: "r".into() };
