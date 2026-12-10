@@ -10,6 +10,7 @@ pub mod paths;
 pub mod progress;
 pub mod snapshot;
 pub mod walk;
+pub mod vault;
 #[cfg(test)]
 pub mod testutil;
 

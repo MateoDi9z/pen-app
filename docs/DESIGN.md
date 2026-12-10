@@ -514,5 +514,8 @@ Del motor, con carpetas temporales (Mac y pendrive simulados), como mínimo:
 
 - Gestor de `.env` / secretos.
 - Vault: archivado comprimido de proyectos fríos en el pendrive (estado `Archivado`).
+  El motor incluye construcción y extracción no destructivas de ZIP con verificación; todavía no
+  hay transacción de retiro del origen, restauración final ni acciones de Vault en la interfaz.
+  En esta etapa se conservan también las carpetas regenerables, por seguridad.
 - Varios pendrives (columna derecha por disco o pestañas).
 - "Guardar en el pendrive sin devolver".
