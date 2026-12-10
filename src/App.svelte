@@ -10,6 +10,7 @@
   import SettingsDialog from './lib/components/SettingsDialog.svelte'
   import ConflictDialog from './lib/components/ConflictDialog.svelte'
   import BothDialog from './lib/components/BothDialog.svelte'
+  import VaultDialog from './lib/components/VaultDialog.svelte'
 
   onMount(() => {
     start()
@@ -48,6 +49,8 @@
       <SettingsDialog />
     {:else if store.dialog?.kind === 'conflicts'}
       <ConflictDialog project={store.dialog.project} repo={store.dialog.repo} />
+    {:else if store.dialog?.kind === 'vault'}
+      <VaultDialog />
     {:else if store.dialog?.kind === 'both'}
       <BothDialog project={store.dialog.project} repo={store.dialog.repo} />
     {/if}

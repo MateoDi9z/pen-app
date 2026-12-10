@@ -1,6 +1,6 @@
 <script lang="ts">
   import { ask, open } from '@tauri-apps/plugin-dialog'
-  import { cloneRepo, removeProject, saveProject, scanProject, setRepos, suggestSteps, type Step } from '../api'
+  import { archiveProject, cloneRepo, removeProject, saveProject, scanProject, setRepos, suggestSteps, type Step } from '../api'
   import { refresh, store } from '../store.svelte'
   import Modal from './Modal.svelte'
   import StepsEditor from './StepsEditor.svelte'
@@ -131,6 +131,21 @@
     refresh()
   }
 
+  async function archive() {
+    const msg = 'El proyecto completo del pendrive pasa a un ZIP en Vault (sin las carpetas de dependencias que se regeneran). Cerrá lo que lo esté usando. Se puede restaurar desde Vault.'
+    if (!id || !(await ask(msg, { kind: 'warning' }))) return
+    busy = true
+    try {
+      await archiveProject(id)
+      store.dialog = null
+    } catch (e) {
+      error = String(e)
+    } finally {
+      busy = false
+      refresh()
+    }
+  }
+
   async function remove() {
     if (!id || !(await ask('Se quita de PENAPP. No se borra ningún archivo.', { kind: 'warning' }))) return
     try {
@@ -183,7 +198,7 @@
   {/each}
   {#if error}<p class="err">{error}</p>{/if}
   {#snippet footer()}
-    {#if existing}<button class="danger" onclick={remove}>Quitar proyecto</button><span class="grow"></span>{/if}
+    {#if existing}<button class="danger" onclick={remove}>Quitar proyecto</button><button disabled={busy} title="Mover el proyecto del pendrive a un ZIP en Vault" onclick={archive}>Archivar en Vault</button><span class="grow"></span>{/if}
     <button onclick={cancel}>Cancelar</button>
     <button class="primary" disabled={busy || !name.trim() || !dir.trim()} onclick={save}>Guardar</button>
   {/snippet}

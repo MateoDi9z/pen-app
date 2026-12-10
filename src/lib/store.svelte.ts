@@ -8,6 +8,7 @@ export type Dialog =
   | { kind: 'conflicts'; project: string; repo: string }
   | { kind: 'project'; id: string | null }
   | { kind: 'settings'; welcome?: boolean }
+  | { kind: 'vault' }
   | { kind: 'log'; project: string; repo: string }
 
 export const keyOf = (k: RepoKey) => `${k.project}/${k.repo}`

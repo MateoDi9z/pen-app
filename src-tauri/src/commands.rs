@@ -88,8 +88,33 @@ pub struct View {
     pub excludes: Excludes,
     pub theme: Theme,
     pub projects: Vec<ProjectView>,
+    pub vault: Vec<VaultItem>,
     pub queue: Vec<JobInfo>,
     pub notices: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct VaultItem {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+}
+
+/// ZIPs de `penapp/vault` del pendrive conectado; si no se puede leer, la lista queda vacía.
+fn vault_items(sh: &Shared) -> Vec<VaultItem> {
+    let Some(root) = sh.config.drives.first().map(|d| &d.root) else { return vec![] };
+    let Some(volume) = crate::drive::volume_of(root) else { return vec![] };
+    if root != &volume.join("penapp/workdir") { return vec![]; }
+    let Ok(dir) = std::fs::read_dir(volume.join("penapp/vault")) else { return vec![] };
+    let mut items: Vec<VaultItem> = dir.flatten().filter_map(|e| {
+        let meta = e.metadata().ok().filter(|m| m.is_file())?;
+        let name = e.file_name().into_string().ok()?;
+        let id = name.strip_suffix(".zip").filter(|id| !id.starts_with('.'))?.to_string();
+        let shown = sh.config.projects.iter().find(|p| p.id == id).map_or_else(|| id.clone(), |p| p.name.clone());
+        Some(VaultItem { id, name: shown, size: meta.len() })
+    }).collect();
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    items
 }
 
 fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec<String>) -> Result<View, String> {
@@ -138,6 +163,7 @@ fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec
         excludes: c.excludes.clone(),
         theme: c.theme,
         projects,
+        vault: vault_items(sh),
         queue,
         notices,
     })
@@ -165,6 +191,109 @@ fn migration_preflight(sh: &Shared) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn no_vault_pending(dir: &Path, id: &str) -> Result<(), String> {
+    for suffix in ["archivar", "restaurar"] {
+        let path = dir.join(format!("{id}.{suffix}"));
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => return Err(format!("Hay una operación pendiente en {}: revisala antes de continuar.", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("No pude comprobar {}: {e}", path.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Falla si algún proceso (que no sea PENAPP) tiene archivos abiertos bajo `dir`.
+fn no_external_activity(dir: &Path) -> Result<(), String> {
+    let out = std::process::Command::new("/usr/sbin/lsof")
+        .args(["+c", "0", "-F", "pcn", "+D"])
+        .arg(dir)
+        .output().map_err(|e| format!("No pude comprobar procesos abiertos en {}: {e}", dir.display()))?;
+    if !out.stderr.is_empty() || !matches!(out.status.code(), Some(0 | 1)) {
+        return Err(format!("No pude comprobar procesos abiertos en {}: {}", dir.display(), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    if !parse_lsof(&String::from_utf8_lossy(&out.stdout), std::process::id() as i32).is_empty() {
+        return Err(format!("Cerrá los procesos que usan {} antes de continuar.", dir.display()));
+    }
+    Ok(())
+}
+
+struct VaultPaths { project: PathBuf, vault: PathBuf, archive: PathBuf }
+
+fn vault_paths(sh: &Shared, id: &str) -> Result<VaultPaths, String> {
+    check_rel(id).map_err(s)?;
+    if id == "." || id.contains('/') {
+        return Err("El identificador del proyecto no es válido para Vault.".into());
+    }
+    let project = sh.config.projects.iter().find(|p| p.id == id).ok_or("No existe el proyecto.")?;
+    let drive = sh.config.drives.iter().find(|d| d.id == project.drive_id).ok_or("No existe el pendrive.")?;
+    let root = &drive.root;
+    let volume = crate::drive::volume_of(root).ok_or("El pendrive no está en /Volumes.")?;
+    if root != &volume.join("penapp/workdir") || !is_mountpoint(&volume)? {
+        return Err("Conectá y migrá el pendrive antes de usar Vault.".into());
+    }
+    let volume_fd = std::fs::File::open(&volume).map_err(s)?;
+    crate::engine::migration::check_mount(&volume_fd, &volume).map_err(s)?;
+    let mac = sh.config.mac_root.join(&project.dir);
+    match std::fs::symlink_metadata(&mac) {
+        Ok(m) if m.is_dir() => {
+            if std::fs::read_dir(&mac).map_err(s)?.next().transpose().map_err(s)?.is_some() {
+                return Err(format!("Hay archivos del proyecto en la Mac: {}.", mac.display()));
+            }
+        }
+        Ok(_) => return Err(format!("Hay una copia del proyecto en la Mac: {}.", mac.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("No pude comprobar {}: {e}", mac.display())),
+    }
+    check_rel(&project.dir).map_err(s)?;
+    let path = root.join(&project.dir);
+    guard(&path, root).map_err(s)?;
+    let vault = volume.join("penapp/vault");
+    Ok(VaultPaths { project: path, archive: vault.join(format!("{id}.zip")), vault })
+}
+
+fn vault_common(core: &Core, sh: &Shared) -> Result<(), String> {
+    if sh.data_dir.join("migration.json").exists() { return Err("Hay una migración pendiente.".into()); }
+    if core.setup.busy() { return Err("Hay preparaciones en curso.".into()); }
+    migration_preflight(sh)
+}
+
+/// Mueve el proyecto completo del pendrive a un ZIP en `penapp/vault`.
+pub fn archive_vault(core: &Core, id: &str) -> Result<(), String> {
+    let _gate = core.migration_gate.lock().unwrap_or_else(|e| e.into_inner());
+    core.worker.with_idle(|sh| {
+        vault_common(core, sh)?;
+        let paths = vault_paths(sh, id)?;
+        no_external_activity(&paths.project)?;
+        let (pending, verified) = crate::engine::vault::staging_dirs(&paths.vault).map_err(s)?;
+        no_vault_pending(&pending, id)?;
+        crate::engine::vault::archive_project_checked(
+            &paths.project, &paths.archive, &pending.join(format!("{id}.archivar")), &verified.join(id),
+            &sh.config.excludes, &|p| no_external_activity(p).map_err(crate::engine::EngineError::Invalid),
+        ).map_err(s)?;
+        let warnings = reconcile(&sh.config, &mut sh.state, &sh.data_dir, false);
+        sh.state.save(&sh.data_dir).map_err(s)?;
+        notify_repos(core, warnings);
+        Ok(())
+    })
+}
+
+/// Restaura el ZIP al workdir del pendrive y recién entonces lo retira.
+pub fn restore_vault(core: &Core, id: &str) -> Result<(), String> {
+    let _gate = core.migration_gate.lock().unwrap_or_else(|e| e.into_inner());
+    core.worker.with_idle(|sh| {
+        vault_common(core, sh)?;
+        let paths = vault_paths(sh, id)?;
+        let (pending, _) = crate::engine::vault::staging_dirs(&paths.vault).map_err(s)?;
+        no_vault_pending(&pending, id)?;
+        crate::engine::vault::restore_project(&paths.archive, &paths.project, &pending.join(format!("{id}.restaurar"))).map_err(s)?;
+        let warnings = reconcile(&sh.config, &mut sh.state, &sh.data_dir, false);
+        sh.state.save(&sh.data_dir).map_err(s)?;
+        notify_repos(core, warnings);
+        Ok(())
+    })
 }
 
 fn is_mountpoint(path: &Path) -> Result<bool, String> {
@@ -632,6 +761,16 @@ pub async fn migrate_drive(core: Cx<'_>) -> Result<(), String> {
         c.sink.emit(Event::DriveChanged);
         Ok(())
     }).await
+}
+
+#[tauri::command]
+pub async fn archive_project(core: Cx<'_>, id: String) -> Result<(), String> {
+    blocking_any(core, move |c| archive_vault(c, &id)).await
+}
+
+#[tauri::command]
+pub async fn restore_project(core: Cx<'_>, id: String) -> Result<(), String> {
+    blocking_any(core, move |c| restore_vault(c, &id)).await
 }
 
 #[tauri::command]
@@ -1120,6 +1259,14 @@ mod tests {
     fn ordinary_directory_is_not_a_mounted_volume() {
         let t = tempfile::tempdir().unwrap();
         assert!(!is_mountpoint(&t.path().canonicalize().unwrap()).unwrap());
+    }
+
+    #[test]
+    fn vault_preflight_refuses_previous_pending_operation() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir(t.path().join("p.archivar")).unwrap();
+        assert!(no_vault_pending(t.path(), "p").is_err());
+        assert!(no_vault_pending(t.path(), "otro").is_ok());
     }
 
     #[test]

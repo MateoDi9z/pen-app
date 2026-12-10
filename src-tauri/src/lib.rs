@@ -82,6 +82,8 @@ pub fn run() {
             commands::get_view,
             commands::save_settings,
             commands::migrate_drive,
+            commands::archive_project,
+            commands::restore_project,
             commands::set_theme,
             commands::save_project,
             commands::remove_project,

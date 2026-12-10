@@ -58,6 +58,7 @@ export type View = {
   excludes: Excludes
   theme: Theme
   projects: ProjectView[]
+  vault: { id: string; name: string; size: number }[]
   queue: JobInfo[]
   notices: string[]
 }
@@ -77,6 +78,8 @@ export const getView = () => invoke<View>('get_view')
 export const saveSettings = (macRoot: string, driveName: string, driveRoot: string, excludes: Excludes) =>
   invoke<void>('save_settings', { macRoot, driveName, driveRoot, excludes })
 export const migrateDrive = () => invoke<void>('migrate_drive')
+export const archiveProject = (id: string) => invoke<void>('archive_project', { id })
+export const restoreProject = (id: string) => invoke<void>('restore_project', { id })
 export const setTheme = (theme: Theme) => invoke<void>('set_theme', { theme })
 export const saveProject = (id: string | null, name: string, dir: string, logoSrc: string | null) =>
   invoke<string>('save_project', { id, name, dir, logoSrc })
