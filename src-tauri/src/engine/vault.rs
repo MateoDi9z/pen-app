@@ -284,14 +284,25 @@ pub fn restore_project(archive: &Path, project: &Path, staging: &Path) -> Result
     if target.metadata().at(project)?.dev() != dev || stage.metadata().at(staging)?.dev() != dev || vault.metadata().at(archive)?.dev() != dev {
         return Err(invalid("La restauración debe permanecer en el mismo volumen."));
     }
-    absent(project)?;
-    absent(staging)?;
     no_pending_retire(archive)?;
-    extract_to_staging(archive, staging)?;
-    if identity(&source.metadata().at(archive)?) != before || identity(&fs::symlink_metadata(archive).at(archive)?) != before {
-        return Err(invalid("El ZIP cambió durante la restauración; se conservó."));
+    match fs::symlink_metadata(project) {
+        // Un corte entre publicar y retirar el ZIP dejó ambos: se completa solo si el destino es idéntico al ZIP.
+        Ok(_) => verify(&mut open_archive(archive)?, project).map_err(|e| invalid(format!(
+            "Ya existe {} y no coincide con el ZIP ({e}); no se tocó nada.", project.display())))?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            absent(staging)?;
+            extract_to_staging(archive, staging)?;
+            if identity(&source.metadata().at(archive)?) != before || identity(&fs::symlink_metadata(archive).at(archive)?) != before {
+                return Err(invalid("El ZIP cambió durante la restauración; se conservó."));
+            }
+            rename_exclusive(&stage, staging, &target, project)?;
+        }
+        Err(e) => return Err(e).at(project),
     }
-    rename_exclusive(&stage, staging, &target, project)?;
+    repair_internal_worktrees(project, &|| {
+        if fs::metadata(project).at(project)?.dev() != dev { return Err(invalid("El proyecto ya no está en el volumen del ZIP.")); }
+        Ok(())
+    }).map_err(|e| invalid(format!("El proyecto se restauró pero no pude reparar sus worktrees: {e}. El ZIP se conservó; reintentá la restauración.")))?;
     if identity(&source.metadata().at(archive)?) != before || identity(&fs::symlink_metadata(archive).at(archive)?) != before {
         return Err(invalid("La restauración y un ZIP distinto quedaron presentes; no se borró el ZIP."));
     }
@@ -335,6 +346,38 @@ pub fn restore_project(archive: &Path, project: &Path, staging: &Path) -> Result
         return Err(io::Error::last_os_error()).at(&private_path);
     }
     vault.sync_all().at(archive.parent().ok_or_else(|| invalid("ZIP inválido."))?)
+}
+
+/// Reescribe los enlaces de los worktrees internos de cada repo del árbol (la ruta pudo cambiar).
+fn repair_internal_worktrees(root: &Path, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    fn linked(repo: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
+        for entry in fs::read_dir(dir).at(dir)? {
+            let entry = entry.at(dir)?;
+            let path = entry.path();
+            if entry.file_name() == ".git" || !entry.file_type().at(&path)?.is_dir() { continue; }
+            if let Ok(text) = fs::read_to_string(path.join(".git")) {
+                if text.lines().any(|l| l.starts_with("gitdir:") && l.contains("/.git/worktrees/")) {
+                    out.push(path.strip_prefix(repo).map_err(|_| invalid("Worktree fuera del repo."))?
+                        .to_str().ok_or_else(|| invalid("Ruta de worktree no es UTF-8."))?.to_string());
+                }
+            }
+            if !path.join(".git").is_dir() { linked(repo, &path, out)?; }
+        }
+        Ok(())
+    }
+    fn visit(dir: &Path, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        if dir.join(".git").is_dir() {
+            let mut wts = Vec::new();
+            linked(dir, dir, &mut wts)?;
+            super::git::repair_worktrees_with(dir, &wts, check)?;
+        }
+        for entry in fs::read_dir(dir).at(dir)? {
+            let entry = entry.at(dir)?;
+            if entry.file_name() != ".git" && entry.file_type().at(&entry.path())?.is_dir() { visit(&entry.path(), check)?; }
+        }
+        Ok(())
+    }
+    visit(root, check)
 }
 
 fn open_archive(path: &Path) -> Result<ZipArchive<File>> {
@@ -749,9 +792,65 @@ mod tests {
         fs::write(project.join("datos"), "original").unwrap();
         let zip = root.join("vault/proyecto.zip");
         create_archive(&project, &zip).unwrap();
+        fs::write(project.join("datos"), "cambiado").unwrap();
         assert!(restore_project(&zip, &project, &root.join("pending/stage")).is_err());
         assert!(zip.exists());
-        assert_eq!(fs::read(project.join("datos")).unwrap(), b"original");
+        assert_eq!(fs::read(project.join("datos")).unwrap(), b"cambiado");
+        assert!(!root.join("pending/stage").exists());
+    }
+
+    #[test]
+    fn restore_completes_a_cut_restore_only_if_destination_matches_the_zip() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for n in ["workdir", "vault", "pending"] { fs::create_dir(root.join(n)).unwrap(); }
+        let project = root.join("workdir/proyecto");
+        crate::engine::testutil::write(&project, ".env", "secreto");
+        let zip = root.join("vault/proyecto.zip");
+        create_archive(&project, &zip).unwrap();
+        // corte tras publicar y antes de retirar: ZIP y destino idénticos
+        restore_project(&zip, &project, &root.join("pending/stage")).unwrap();
+        assert!(!zip.exists());
+        assert_eq!(fs::read(project.join(".env")).unwrap(), b"secreto");
+    }
+
+    #[test]
+    fn restore_keeps_zip_and_project_when_worktree_repair_fails() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for n in ["workdir", "vault", "pending"] { fs::create_dir(root.join(n)).unwrap(); }
+        let project = root.join("workdir/proyecto");
+        crate::engine::testutil::repo_with_worktree(&project);
+        crate::engine::testutil::write(&project, ".worktrees/otro/.git", "gitdir: /x/.git/worktrees/otro\n");
+        let zip = root.join("vault/proyecto.zip");
+        create_archive(&project, &zip).unwrap();
+        fs::rename(&project, root.join("viejo")).unwrap();
+        let stage = root.join("pending/stage");
+        assert!(restore_project(&zip, &project, &stage).is_err());
+        assert!(zip.exists());
+        assert!(project.join(".git").is_dir());
+        assert!(root.join("viejo/.git").is_dir());
+        // reintento: sigue sin pisar nada
+        assert!(restore_project(&zip, &project, &stage).is_err());
+        assert!(zip.exists());
+    }
+
+    #[test]
+    fn restore_repairs_worktree_links_of_a_moved_project() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for n in ["workdir", "vault", "pending"] { fs::create_dir(root.join(n)).unwrap(); }
+        let original = root.join("workdir/proyecto");
+        crate::engine::testutil::repo_with_worktree(&original.join("repo"));
+        let zip = root.join("vault/proyecto.zip");
+        create_archive(&original, &zip).unwrap();
+        fs::remove_dir_all(&original).unwrap();
+        let moved = root.join("workdir/otro");
+        restore_project(&zip, &moved, &root.join("pending/stage")).unwrap();
+        crate::engine::testutil::git(&moved.join("repo/.worktrees/wt"), &["status", "--porcelain"]);
+        let back = fs::read_to_string(moved.join("repo/.git/worktrees/wt/gitdir")).unwrap();
+        assert!(back.starts_with(moved.to_str().unwrap()), "{back}");
+        assert!(!zip.exists());
     }
 
     #[test]
