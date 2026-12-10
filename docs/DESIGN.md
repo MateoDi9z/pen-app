@@ -516,12 +516,13 @@ El ejecutable de la app despacha `--pen` o el nombre `pen` antes de iniciar
 Tauri. `list` y `status` leen configuración y estado sin reconciliar ni escribir;
 el estado mostrado puede quedar desactualizado frente a cambios externos.
 `init` agrega un bloque delimitado a `AGENTS.md` en el checkout local mediante
-un temporal exclusivo y rename. El CLI todavía no traslada repositorios: esas
-operaciones siguen siendo responsabilidad de la interfaz.
+un temporal exclusivo y rename. `bring` y `return` usan la cola y preparación
+existentes, sin forzar conflictos ni cancelar preparación en curso.
 
 El arranque adquiere un `flock` por usuario antes de iniciar Tauri o reconciliar.
 El runtime común mantiene el lock mientras espera el fin de las colas; la UI
 espera si otro dueño sigue activo. El socket Unix vive en un directorio privado
-con nombre corto y se retira únicamente bajo el lock. Por ahora el transporte
-solo admite una comprobación de conectividad; los traslados por CLI y la
-coordinación de clientes durante el arranque quedan pendientes.
+con nombre corto y se retira únicamente bajo el lock. Un CLI usa el dueño
+existente o inicia el runtime headless; espera el resultado y drena las colas.
+Una desconexión después del envío se informa como resultado incierto, sin
+repetir automáticamente el traslado.

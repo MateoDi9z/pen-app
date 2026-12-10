@@ -4,11 +4,13 @@ use crate::engine::fsutil::{free_bytes, human_bytes, unique_name};
 use crate::state::{Location, State, repo_key};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const BEGIN: &str = "<!-- PENAPP:BEGIN -->";
 const END: &str = "<!-- PENAPP:END -->";
 const BLOCK: &str = "<!-- PENAPP:BEGIN -->\n## PENAPP\n\nConsultá `pen --help` y `pen list` para encontrar proyectos. Nunca trabajes directamente en el pendrive: trabajá en la copia de la Mac. Pedí permiso al usuario antes de devolver un proyecto. Ante errores o conflictos, no borres ni sobrescribas copias; consultá al usuario.\n<!-- PENAPP:END -->";
-const HELP: &str = "PENAPP\n\n  pen init          Agrega instrucciones al checkout actual\n  pen list [filtro] Lista los repos configurados\n  pen status        Muestra discos y espacio libre\n  pen --help        Muestra esta ayuda";
+const HELP: &str = "PENAPP\n\n  pen init          Agrega instrucciones al checkout actual\n  pen list [filtro] Lista los repos configurados\n  pen status        Muestra discos y espacio libre\n  pen bring <id>    Trae un repo a la Mac\n  pen return <id>   Devuelve un repo al disco\n  pen --help        Muestra esta ayuda";
 
 pub(crate) fn data_dir() -> Result<PathBuf, String> {
     std::env::var_os("HOME").map(PathBuf::from).map(|h| h.join("Library/Application Support/com.penapp.desktop"))
@@ -30,8 +32,44 @@ pub fn run(args: &[String]) -> Result<(), String> {
         [arg] if arg == "list" => list(&data_dir()?, None),
         [arg, filter] if arg == "list" => list(&data_dir()?, Some(filter)),
         [arg] if arg == "status" => status(&data_dir()?),
+        [arg, id] if arg == "bring" || arg == "return" => transfer(&data_dir()?, arg, id),
         _ => Err("Comando inválido. Consultá `pen --help`.".into()),
     }
+}
+
+struct Quiet;
+impl crate::events::Sink for Quiet {
+    fn emit(&self, _: crate::events::Event) {}
+}
+
+fn transfer(data: &Path, action: &str, id: &str) -> Result<(), String> {
+    let message = format!("{action}\n{id}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(stream) = crate::runtime::connect(data) {
+            return report(crate::runtime::exchange(stream, &message));
+        }
+        match crate::runtime::Owner::try_acquire(data).map_err(|e| e.to_string())? {
+            Some(owner) => {
+                let runtime = crate::runtime::Runtime::headless(&owner, data, Arc::new(Quiet)).map_err(|e| e.to_string())?;
+                let core = runtime.core.clone();
+                let server = owner.serve(move |message| crate::runtime::handle(&core, message)).map_err(|e| e.to_string())?;
+                let stream = crate::runtime::connect(data).map_err(|e| e.to_string())?;
+                let result = report(crate::runtime::exchange(stream, &message));
+                drop(server);
+                drop(runtime);
+                return result;
+            }
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            None => return Err("PENAPP está iniciando y no respondió; reintentá más tarde.".into()),
+        }
+    }
+}
+
+fn report(result: std::io::Result<String>) -> Result<(), String> {
+    let result = result.map_err(|e| format!("Se perdió la conexión ({e}); el resultado es incierto. Revisá la app antes de reintentar."))?;
+    let reply: crate::runtime::Reply = serde_json::from_str(&result).map_err(|_| "Respuesta inválida; verificá la app antes de reintentar.".to_string())?;
+    if reply.ok { println!("{}", reply.message); Ok(()) } else { Err(reply.message) }
 }
 
 fn init(cwd: &Path, data: &Path) -> Result<(), String> {

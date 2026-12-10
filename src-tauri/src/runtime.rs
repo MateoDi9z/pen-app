@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::thread::JoinHandle;
 use std::time::Duration;
-use crate::{commands::Core, config::Config, events::Sink, setup::SetupQueue, state::{State, reconcile}, worker::{Shared, Worker}};
+use crate::{commands::Core, config::Config, events::{Sink, JobKind, JobResult, RepoKey}, setup::{SetupQueue, SetupStatus}, state::{State, reconcile, repo_key}, worker::{Shared, Worker}, engine::fsutil::{free_bytes, human_bytes}};
 use std::sync::Mutex;
 
 const MAX_MESSAGE: usize = 64 * 1024;
@@ -63,7 +63,7 @@ impl Owner {
         Ok(Some(Self { _lock: file, socket: dir.join("socket"), data: data.to_path_buf() }))
     }
 
-    pub fn serve(&self, handler: impl Fn(String) -> String + Send + 'static) -> io::Result<Server> {
+    pub fn serve(&self, handler: impl Fn(String) -> String + Send + Sync + 'static) -> io::Result<Server> {
         let lock = self._lock.try_clone()?;
         match fs::remove_file(&self.socket) {
             Ok(()) => {}
@@ -74,16 +74,27 @@ impl Owner {
         fs::set_permissions(&self.socket, fs::Permissions::from_mode(0o600))?;
         let stopping = Arc::new(AtomicBool::new(false));
         let flag = stopping.clone();
+        let handler = Arc::new(handler);
+        let socket = self.socket.clone();
         let thread = std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if flag.load(Ordering::Acquire) { break; }
-                let Ok(mut stream) = stream else { break };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-                if let Ok(message) = read_message(&mut stream) {
-                    let _ = write_message(&mut stream, &handler(message));
+            let mut clients = Vec::new();
+            loop {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                if flag.load(Ordering::Acquire) {
+                    let _ = fs::remove_file(&socket);
+                    let _ = listener.set_nonblocking(true);
                 }
+                let handler = handler.clone();
+                clients.retain(|client: &JoinHandle<()>| !client.is_finished());
+                clients.push(std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                    if let Ok(message) = read_message(&mut stream) {
+                        let _ = write_message(&mut stream, &handler(message));
+                    }
+                }));
             }
+            for client in clients { let _ = client.join(); }
         });
         Ok(Server { _lock: lock, socket: self.socket.clone(), stopping, thread: Some(thread) })
     }
@@ -158,10 +169,74 @@ fn write_message(stream: &mut UnixStream, message: &str) -> io::Result<()> {
 }
 
 pub fn request(data: &Path, message: &str) -> io::Result<String> {
+    exchange(connect(data)?, message)
+}
+
+pub fn connect(data: &Path) -> io::Result<UnixStream> {
     let socket = directory(data)?.join("socket");
-    let mut stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    UnixStream::connect(socket)
+}
+
+pub fn exchange(mut stream: UnixStream, message: &str) -> io::Result<String> {
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     write_message(&mut stream, message)?;
     read_message(&mut stream)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Reply {
+    pub ok: bool,
+    pub message: String,
+}
+
+pub fn handle(core: &Arc<Core>, message: String) -> String {
+    let result = handle_inner(core, &message);
+    let reply = match result {
+        Ok(message) => Reply { ok: true, message },
+        Err(message) => Reply { ok: false, message },
+    };
+    serde_json::to_string(&reply).unwrap_or_else(|_| "{\"ok\":false,\"message\":\"Error de respuesta\"}".into())
+}
+
+fn handle_inner(core: &Arc<Core>, message: &str) -> Result<String, String> {
+    let (action, id) = message.split_once('\n').ok_or("Petición inválida.")?;
+    let kind = match action {
+        "bring" => JobKind::Bring,
+        "return" => JobKind::Return { use_mac: false },
+        _ => return Err("Operación desconocida.".into()),
+    };
+    let (key, paths) = {
+        let sh = core.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let (p, r) = sh.config.projects.iter().flat_map(|p| p.repos.iter().map(move |r| (p, r)))
+            .find(|(p, r)| repo_key(&p.id, &r.path) == id).ok_or("ID desconocido: consultá `pen list`.")?;
+        (RepoKey { project: p.id.clone(), repo: r.path.clone() }, sh.config.repo_paths(&p.id, &r.path).map_err(|e| e.to_string())?)
+    };
+    let before_mac = free_bytes(&paths.mac_root).ok();
+    let before_drive = free_bytes(&paths.drive_root).ok();
+    let rx = core.worker.enqueue_cli(kind, key.clone())?;
+    let (result, notices) = rx.recv().map_err(|_| "Se perdió el resultado; verificá la app antes de reintentar.".to_string())?;
+    core.worker.wait_idle();
+    core.setup.wait_idle();
+    let after_mac = free_bytes(&paths.mac_root).ok();
+    let after_drive = free_bytes(&paths.drive_root).ok();
+    let space = |n: Option<u64>| n.map(human_bytes).unwrap_or_else(|| "desconocido".into());
+    let mut text = format!("Ruta Mac: {}\nLibres Mac: {} → {}; disco: {} → {}", paths.mac.display(), space(before_mac), space(after_mac), space(before_drive), space(after_drive));
+    for notice in notices { text.push_str(&format!("\nAviso: {notice}")); }
+    let pending = core.shared.lock().unwrap_or_else(|e| e.into_inner()).state.repos
+        .get(&repo_key(&key.project, &key.repo)).is_some_and(|s| !s.pending_clean.is_empty());
+    if action == "bring" && pending { text.push_str("\nAviso: quedó pendiente la limpieza en el disco."); }
+    if after_mac.is_some_and(|n| n < 5 * 1024 * 1024 * 1024) || after_drive.is_some_and(|n| n < 5 * 1024 * 1024 * 1024) {
+        text.push_str("\nAviso: quedan menos de 5 GiB libres.");
+    }
+    match result {
+        JobResult::Ok => {
+            if action == "bring" && let SetupStatus::Failed { message, .. } = core.setup.status(&key) {
+                return Err(format!("Repo copiado, pero falló la preparación: {message}\n{text}"));
+            }
+            Ok(text)
+        }
+        JobResult::Conflicts { .. } => Err(format!("Hay conflictos; la copia de la Mac sigue intacta. Abrí la app para resolverlos.\n{text}")),
+        JobResult::Error { message } => Err(format!("{message}\n{text}")),
+        JobResult::Cancelled => Err(format!("Operación cancelada o quitada de la cola.\n{text}")),
+    }
 }

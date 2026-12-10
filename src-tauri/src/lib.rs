@@ -69,7 +69,8 @@ pub fn run() {
             let sink: Arc<dyn Sink> = Arc::new(TauriSink(app.handle().clone()));
             let runtime = runtime::Runtime::from_loaded(&owner, data_dir.clone(), config, state, sink, notices)?;
             let core = runtime.core.clone();
-            let server = owner.serve(|message| if message == "ping" { "pong".into() } else { "Comando IPC desconocido.".into() })?;
+            let ipc_core = core.clone();
+            let server = owner.serve(move |message| runtime::handle(&ipc_core, message))?;
             let c = core.clone();
             match drive::watch_volumes(move || commands::on_volumes_changed(&c)) {
                 Ok(w) => *core.watcher.lock().unwrap_or_else(|e| e.into_inner()) = Some(w),

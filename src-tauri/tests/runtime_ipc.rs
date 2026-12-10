@@ -27,6 +27,17 @@ fn client_reaches_existing_owner() {
 }
 
 #[test]
+fn result_can_take_longer_than_handshake_timeout() {
+    let temp = tempfile::tempdir().unwrap();
+    let owner = Owner::try_acquire(temp.path()).unwrap().unwrap();
+    let _server = owner.serve(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(3200));
+        "listo".into()
+    }).unwrap();
+    assert_eq!(request(temp.path(), "trabajo").unwrap(), "listo");
+}
+
+#[test]
 fn headless_rejects_first_use_and_invalid_config_without_writing() {
     let temp = tempfile::tempdir().unwrap();
     let owner = Owner::try_acquire(temp.path()).unwrap().unwrap();
@@ -63,4 +74,33 @@ fn headless_runtime_drains_transfer_and_clean() {
     drop(runtime);
     assert_eq!(std::fs::read_to_string(mac.join("P/r/file")).unwrap(), "contenido");
     assert!(!drive.join("P/r/node_modules").exists());
+}
+
+#[test]
+fn cli_return_does_not_cancel_running_setup() {
+    use penapp_lib::config::{Config, Drive, Project, Repo};
+    use penapp_lib::events::{JobKind, JobResult, RepoKey};
+    use penapp_lib::setup::SetupStatus;
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let drive = temp.path().join("drive");
+    let mac = temp.path().join("mac");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(drive.join("P/r")).unwrap();
+    std::fs::create_dir_all(&mac).unwrap();
+    std::fs::write(drive.join("P/r/file"), "contenido").unwrap();
+    Config { mac_root: mac.clone(), drives: vec![Drive { id: "d".into(), name: "USB".into(), root: drive }],
+        projects: vec![Project { id: "p".into(), name: "P".into(), logo: None, drive_id: "d".into(), dir: "P".into(),
+            repos: vec![Repo { path: "r".into(), name: None, steps: vec![], steps_in_worktrees: false }] }], ..Config::default() }
+        .save(&data).unwrap();
+    let owner = Owner::try_acquire(&data).unwrap().unwrap();
+    let runtime = Runtime::headless(&owner, &data, Arc::new(Quiet)).unwrap();
+    let key = RepoKey { project: "p".into(), repo: "r".into() };
+    runtime.core.worker.enqueue_cli(JobKind::Bring, key.clone()).unwrap().recv().unwrap();
+    runtime.wait_idle();
+    runtime.core.setup.enqueue(key.clone(), vec![(mac.join("P/r"), "sleep 2".into())]);
+    let result = runtime.core.worker.enqueue_cli(JobKind::Return { use_mac: false }, key.clone()).unwrap().recv().unwrap();
+    assert!(matches!(result.0, JobResult::Error { message } if message.contains("preparación")));
+    assert!(matches!(runtime.core.setup.status(&key), SetupStatus::Queued | SetupStatus::Running { .. }));
+    assert!(mac.join("P/r/file").exists());
 }

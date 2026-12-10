@@ -151,3 +151,121 @@ fn init_does_not_edit_a_checkout_outside_current_directory() {
     assert!(!out.status.success());
     assert!(!repo.join("AGENTS.md").exists());
 }
+
+#[test]
+fn headless_bring_and_return_roundtrip() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("Library/Application Support/com.penapp.desktop");
+    let drive = t.path().join("drive");
+    let mac = t.path().join("mac");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(drive.join("P/node_modules")).unwrap();
+    std::fs::create_dir_all(&mac).unwrap();
+    std::fs::write(drive.join("P/file"), "original").unwrap();
+    std::fs::write(drive.join("P/node_modules/cache"), "cache").unwrap();
+    let config = serde_json::json!({
+        "mac_root": mac, "drives": [{"id":"d","name":"USB","root":drive}],
+        "projects": [{"id":"p","name":"P","drive_id":"d","dir":"P","repos":[{"path":"."}]}]
+    });
+    std::fs::write(data.join("config.json"), config.to_string()).unwrap();
+    let out = pen(t.path(), t.path(), &["bring", "p/."]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read_to_string(mac.join("P/file")).unwrap(), "original");
+    assert!(!drive.join("P/node_modules").exists());
+    std::fs::write(mac.join("P/file"), "editado").unwrap();
+    let mtime = std::fs::metadata(drive.join("P/file")).unwrap().modified().unwrap();
+    std::fs::write(drive.join("P/file"), "otro lado").unwrap();
+    let conflict = pen(t.path(), t.path(), &["return", "p/."]);
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("conflicto"));
+    assert_eq!(std::fs::read_to_string(mac.join("P/file")).unwrap(), "editado");
+    std::fs::write(drive.join("P/file"), "original").unwrap();
+    std::fs::File::options().write(true).open(drive.join("P/file")).unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(mtime)).unwrap();
+    let out = pen(t.path(), t.path(), &["return", "p/."]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read_to_string(drive.join("P/file")).unwrap(), "editado");
+    assert!(!mac.join("P").exists());
+}
+
+#[test]
+fn cli_connects_to_existing_owner() {
+    use penapp_lib::{events::{Event, Sink}, runtime::{Owner, Runtime}};
+    use std::sync::Arc;
+    struct Quiet;
+    impl Sink for Quiet { fn emit(&self, _: Event) {} }
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("Library/Application Support/com.penapp.desktop");
+    let drive = t.path().join("drive");
+    let mac = t.path().join("mac");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(drive.join("P/r")).unwrap();
+    std::fs::create_dir_all(&mac).unwrap();
+    std::fs::write(drive.join("P/r/file"), "hola").unwrap();
+    let config = serde_json::json!({
+        "mac_root": mac, "drives": [{"id":"d","name":"USB","root":drive}],
+        "projects": [{"id":"p","name":"P","drive_id":"d","dir":"P","repos":[{"path":"r"}]}]
+    });
+    std::fs::write(data.join("config.json"), config.to_string()).unwrap();
+    let owner = Owner::try_acquire(&data).unwrap().unwrap();
+    let runtime = Runtime::headless(&owner, &data, Arc::new(Quiet)).unwrap();
+    let core = runtime.core.clone();
+    let server = owner.serve(move |request| penapp_lib::runtime::handle(&core, request)).unwrap();
+    let out = pen(t.path(), t.path(), &["bring", "p/r"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read_to_string(mac.join("P/r/file")).unwrap(), "hola");
+    drop(server);
+}
+
+#[test]
+fn simultaneous_clients_share_headless_owner() {
+    use std::process::Stdio;
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("Library/Application Support/com.penapp.desktop");
+    let drive = t.path().join("drive");
+    let mac = t.path().join("mac");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&mac).unwrap();
+    for repo in ["a", "b"] {
+        std::fs::create_dir_all(drive.join("P").join(repo)).unwrap();
+        std::fs::write(drive.join("P").join(repo).join("file"), repo).unwrap();
+    }
+    let config = serde_json::json!({
+        "mac_root": mac, "drives": [{"id":"d","name":"USB","root":drive}],
+        "projects": [{"id":"p","name":"P","drive_id":"d","dir":"P","repos":[{"path":"a"},{"path":"b"}]}]
+    });
+    std::fs::write(data.join("config.json"), config.to_string()).unwrap();
+    let spawn = |id| Command::new(env!("CARGO_BIN_EXE_penapp")).args(["--pen", "bring", id])
+        .env("HOME", t.path()).current_dir(t.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let a = spawn("p/a");
+    let b = spawn("p/b");
+    for child in [a, b] {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert!(mac.join("P/a/file").is_file());
+    assert!(mac.join("P/b/file").is_file());
+}
+
+#[test]
+fn failed_setup_reports_existing_copy() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("Library/Application Support/com.penapp.desktop");
+    let drive = t.path().join("drive");
+    let mac = t.path().join("mac");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(drive.join("P/r")).unwrap();
+    std::fs::create_dir_all(&mac).unwrap();
+    std::fs::write(drive.join("P/r/file"), "contenido").unwrap();
+    let config = serde_json::json!({
+        "mac_root": mac, "drives": [{"id":"d","name":"USB","root":drive}],
+        "projects": [{"id":"p","name":"P","drive_id":"d","dir":"P",
+            "repos":[{"path":"r","steps":[{"dir":".","cmd":"exit 7"}]}]}]
+    });
+    std::fs::write(data.join("config.json"), config.to_string()).unwrap();
+    let out = pen(t.path(), t.path(), &["bring", "p/r"]);
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("Repo copiado") && error.contains("preparación"), "{error}");
+    assert_eq!(std::fs::read_to_string(mac.join("P/r/file")).unwrap(), "contenido");
+}

@@ -112,8 +112,9 @@ ln -s /Applications/PENAPP.app/Contents/MacOS/penapp "$HOME/.local/bin/pen"
 
 Agregá `~/.local/bin` al PATH si hace falta. El enlace apunta a la app, por lo
 que sigue funcionando al actualizarla en la misma ubicación. Usá `pen list
-[filtro]`, `pen status`, `pen init` y `pen --help`. Traer y devolver todavía se
-hacen desde la app. Las consultas leen el estado guardado, que puede no reflejar
+[filtro]`, `pen status`, `pen init`, `pen bring <id>`, `pen return <id>` y
+`pen --help`. Usá el ID completo que muestra `pen list`. Los conflictos se
+resuelven en la app. Las consultas leen el estado guardado, que puede no reflejar
 cambios externos hasta que la app lo actualice.
 
 Para instalar la skill en OpenCode, copiá `skills/pen/SKILL.md` de este repo a

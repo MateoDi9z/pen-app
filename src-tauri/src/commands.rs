@@ -710,8 +710,7 @@ pub async fn retry_setup(core: Cx<'_>, project: String, repo: String) -> Result<
         };
         let snap = walk(&p.mac, &ex, &Cancel::default()).map_err(s)?.snapshot;
         let wts = linked_worktrees(&p.mac, &snap).map_err(s)?;
-        no_transfer(&c.worker.queue(), &key)?; // de nuevo: el recorrido pudo tardar
-        c.setup.enqueue(key, expand_steps(&p.mac, &r.steps, r.steps_in_worktrees, &wts));
+        c.worker.enqueue_setup(key, expand_steps(&p.mac, &r.steps, r.steps_in_worktrees, &wts))?;
         Ok(())
     })
     .await
