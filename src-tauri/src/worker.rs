@@ -103,18 +103,26 @@ impl Worker {
         q.low.retain(|j| j.id != id);
         if q.normal.len() + q.low.len() != before {
             self.0.queue_changed(&q);
+            self.0.cv.notify_all();
         }
     }
 
     pub fn queue(&self) -> Vec<JobInfo> {
         self.0.lock_q().list()
     }
+
+    pub fn wait_idle(&self) {
+        let mut q = self.0.lock_q();
+        while q.current.is_some() || !q.normal.is_empty() || !q.low.is_empty() {
+            q = self.0.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
         self.0.lock_q().shutdown = true;
-        self.0.cv.notify_one();
+        self.0.cv.notify_all();
     }
 }
 
@@ -156,7 +164,7 @@ impl Inner {
         let id = info.id;
         if is_transfer(&info.kind) { q.normal.push_back(info) } else { q.low.push_back(info) }
         self.queue_changed(&q);
-        self.cv.notify_one();
+        self.cv.notify_all();
         Ok(id)
     }
 
@@ -187,6 +195,7 @@ impl Inner {
                 self.sink.emit(Event::JobFinished { job: info, result });
             }
             self.queue_changed(&q);
+            self.cv.notify_all();
         }
     }
 

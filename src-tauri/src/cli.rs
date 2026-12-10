@@ -10,7 +10,7 @@ const END: &str = "<!-- PENAPP:END -->";
 const BLOCK: &str = "<!-- PENAPP:BEGIN -->\n## PENAPP\n\nConsultá `pen --help` y `pen list` para encontrar proyectos. Nunca trabajes directamente en el pendrive: trabajá en la copia de la Mac. Pedí permiso al usuario antes de devolver un proyecto. Ante errores o conflictos, no borres ni sobrescribas copias; consultá al usuario.\n<!-- PENAPP:END -->";
 const HELP: &str = "PENAPP\n\n  pen init          Agrega instrucciones al checkout actual\n  pen list [filtro] Lista los repos configurados\n  pen status        Muestra discos y espacio libre\n  pen --help        Muestra esta ayuda";
 
-fn data_dir() -> Result<PathBuf, String> {
+pub(crate) fn data_dir() -> Result<PathBuf, String> {
     std::env::var_os("HOME").map(PathBuf::from).map(|h| h.join("Library/Application Support/com.penapp.desktop"))
         .ok_or_else(|| "No se encontró HOME.".into())
 }

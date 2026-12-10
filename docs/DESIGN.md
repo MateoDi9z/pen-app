@@ -518,3 +518,10 @@ el estado mostrado puede quedar desactualizado frente a cambios externos.
 `init` agrega un bloque delimitado a `AGENTS.md` en el checkout local mediante
 un temporal exclusivo y rename. El CLI todavía no traslada repositorios: esas
 operaciones siguen siendo responsabilidad de la interfaz.
+
+El arranque adquiere un `flock` por usuario antes de iniciar Tauri o reconciliar.
+El runtime común mantiene el lock mientras espera el fin de las colas; la UI
+espera si otro dueño sigue activo. El socket Unix vive en un directorio privado
+con nombre corto y se retira únicamente bajo el lock. Por ahora el transporte
+solo admite una comprobación de conectividad; los traslados por CLI y la
+coordinación de clientes durante el arranque quedan pendientes.

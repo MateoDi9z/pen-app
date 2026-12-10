@@ -277,6 +277,7 @@ impl Inner {
             if st.queue.iter().any(|(r, _)| *r == repo) {
                 self.set_status(&mut st, &repo, SetupStatus::Queued);
             }
+            self.cv.notify_all();
         }
     }
 
@@ -348,6 +349,7 @@ impl SetupQueue {
         st.queue.retain(|(r, _)| *r != repo);
         if runs.is_empty() {
             self.0.set_status(&mut st, &repo, SetupStatus::Done);
+            self.0.cv.notify_all();
             return;
         }
         let is_running = st.running.as_ref().is_some_and(|(r, _)| *r == repo);
@@ -355,7 +357,7 @@ impl SetupQueue {
         if !is_running {
             self.0.set_status(&mut st, &repo, SetupStatus::Queued);
         }
-        self.0.cv.notify_one();
+        self.0.cv.notify_all();
     }
 
     pub fn cancel(&self, repo: &RepoKey) {
@@ -368,12 +370,20 @@ impl SetupQueue {
             _ if removed => self.0.set_status(&mut st, repo, SetupStatus::Idle),
             _ => {}
         }
+        self.0.cv.notify_all();
     }
 
     /// ¿Hay algo preparándose o en cola?
     pub fn busy(&self) -> bool {
         let st = self.0.lock();
         st.running.is_some() || !st.queue.is_empty()
+    }
+
+    pub fn wait_idle(&self) {
+        let mut st = self.0.lock();
+        while st.running.is_some() || !st.queue.is_empty() {
+            st = self.0.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     pub fn status(&self, repo: &RepoKey) -> SetupStatus {
@@ -384,7 +394,7 @@ impl SetupQueue {
 impl Drop for SetupQueue {
     fn drop(&mut self) {
         self.0.lock().shutdown = true;
-        self.0.cv.notify_one();
+        self.0.cv.notify_all();
     }
 }
 
