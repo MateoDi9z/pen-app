@@ -269,6 +269,42 @@ pub fn archive_project_checked(project: &Path, archive: &Path, pending: &Path, v
     complete_archive(project, archive, pending, verified, &omitted, &dirs, check)
 }
 
+/// Libera el espacio del árbol ya verificado contra el ZIP. Nunca toca `.penapp-pending`:
+/// `verified_root` tiene que ser el directorio `.penapp-verified` y el árbol, hijo directo.
+pub fn purge_verified(verified_root: &Path, id: &str) -> Result<()> {
+    if verified_root.file_name() != Some(OsStr::new(".penapp-verified")) {
+        return Err(invalid("Solo se purga .penapp-verified."));
+    }
+    super::paths::check_rel(id)?;
+    if id.contains('/') { return Err(invalid("Identificador inválido.")); }
+    real_dir(verified_root)?;
+    super::remove_tree(&verified_root.join(id), verified_root, &super::Cancel::default())
+}
+
+/// Retoma un archivado cortado dejado en `pending`. Con ZIP presente intenta completar la
+/// verificación (y el paso a `verified`); si no puede, devuelve el árbol al workdir sin pisar nada.
+/// Sin ZIP solo devuelve el árbol. Nunca borra.
+pub fn resume_archive(project: &Path, archive: &Path, pending: &Path, verified: &Path, excludes: &super::Excludes, check: &dyn Fn(&Path) -> Result<()>) -> Result<()> {
+    real_dir(pending)?;
+    let dirs = ArchiveDirs { src: parent_fd(project)?, stage: parent_fd(pending)?, done: parent_fd(verified)? };
+    let dev = dirs.src.metadata().at(project)?.dev();
+    if dirs.stage.metadata().at(pending)?.dev() != dev || dirs.done.metadata().at(verified)?.dev() != dev {
+        return Err(invalid("Vault y el proyecto deben estar en el mismo volumen."));
+    }
+    absent(project)?;
+    match fs::symlink_metadata(archive) {
+        Ok(m) if m.is_file() => {
+            absent(verified)?;
+            // Recalcular los excluidos es seguro: la verificación es byte a byte contra el ZIP.
+            let omitted = safe_exclusions(pending, excludes)?;
+            complete_archive(project, archive, pending, verified, &omitted, &dirs, check)
+        }
+        Ok(_) => Err(invalid(format!("{} no es un archivo normal; el árbol sigue en {}.", archive.display(), pending.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => rename_exclusive(&dirs.stage, pending, &dirs.src, project),
+        Err(e) => Err(e).at(archive),
+    }
+}
+
 fn identity(m: &fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
     (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
 }
@@ -290,8 +326,13 @@ pub fn restore_project(archive: &Path, project: &Path, staging: &Path) -> Result
         Ok(_) => verify(&mut open_archive(archive)?, project).map_err(|e| invalid(format!(
             "Ya existe {} y no coincide con el ZIP ({e}); no se tocó nada.", project.display())))?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            absent(staging)?;
-            extract_to_staging(archive, staging)?;
+            match fs::symlink_metadata(staging) {
+                // Un corte previo dejó el staging: se reusa solo si es idéntico al ZIP; nunca se borra.
+                Ok(_) => verify(&mut open_archive(archive)?, staging).map_err(|e| invalid(format!(
+                    "Hay una restauración previa incompleta en {} ({e}); revisala o borrala y reintentá.", staging.display())))?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => extract_to_staging(archive, staging)?,
+                Err(e) => return Err(e).at(staging),
+            }
             if identity(&source.metadata().at(archive)?) != before || identity(&fs::symlink_metadata(archive).at(archive)?) != before {
                 return Err(invalid("El ZIP cambió durante la restauración; se conservó."));
             }
@@ -797,6 +838,98 @@ mod tests {
         assert!(zip.exists());
         assert_eq!(fs::read(project.join("datos")).unwrap(), b"cambiado");
         assert!(!root.join("pending/stage").exists());
+    }
+
+    #[test]
+    fn purge_frees_verified_tree_and_zip_restores_identically() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for n in ["workdir", "vault", "pending", "verified"] { fs::create_dir(root.join(n)).unwrap(); }
+        let verified = root.join(".penapp-verified");
+        fs::rename(root.join("verified"), &verified).unwrap();
+        let project = root.join("workdir/proyecto");
+        crate::engine::testutil::repo_with_worktree(&project.join("repo"));
+        crate::engine::testutil::write(&project, ".env", "secreto");
+        crate::engine::testutil::write(&project, "repo/node_modules/a", "cache");
+        crate::engine::testutil::write(&project, "suelto.txt", "x");
+        symlink("suelto.txt", project.join("enlace")).unwrap();
+        fs::set_permissions(project.join(".env"), fs::Permissions::from_mode(0o600)).unwrap();
+        let zip = root.join("vault/proyecto.zip");
+        archive_project(&project, &zip, &root.join("pending/proyecto"), &verified.join("proyecto"), &super::super::Excludes::default()).unwrap();
+        purge_verified(&verified, "proyecto").unwrap();
+        assert!(!verified.join("proyecto").exists() && verified.is_dir());
+        restore_project(&zip, &project, &root.join("pending/restaurar")).unwrap();
+        assert_eq!(fs::read(project.join(".env")).unwrap(), b"secreto");
+        assert_eq!(fs::metadata(project.join(".env")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_link(project.join("enlace")).unwrap(), Path::new("suelto.txt"));
+        assert!(!project.join("repo/node_modules").exists());
+        crate::engine::testutil::git(&project.join("repo/.worktrees/wt"), &["status", "--porcelain"]);
+    }
+
+    #[test]
+    fn purge_refuses_other_directories_and_traversal() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join(".penapp-pending/p")).unwrap();
+        fs::create_dir(root.join(".penapp-verified")).unwrap();
+        assert!(purge_verified(&root.join(".penapp-pending"), "p").is_err());
+        assert!(purge_verified(&root.join(".penapp-verified"), "../.penapp-pending").is_err());
+        assert!(root.join(".penapp-pending/p").exists());
+    }
+
+    #[test]
+    fn resume_completes_a_cut_archive_or_rolls_it_back() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for n in ["workdir", "vault", "pending", "verified"] { fs::create_dir(root.join(n)).unwrap(); }
+        let project = root.join("workdir/proyecto");
+        crate::engine::testutil::repo_with_worktree(&project.join("repo"));
+        crate::engine::testutil::write(&project, "repo/node_modules/a", "cache");
+        let zip = root.join("vault/proyecto.zip");
+        create_archive_filtered(&project, &zip, &super::super::Excludes::default()).unwrap();
+        // corte tras mover al staging y antes de verificar
+        let pending = root.join("pending/proyecto.archivar");
+        fs::rename(&project, &pending).unwrap();
+        let ex = super::super::Excludes::default();
+        resume_archive(&project, &zip, &pending, &root.join("verified/proyecto"), &ex, &|_| Ok(())).unwrap();
+        assert!(!pending.exists() && root.join("verified/proyecto/repo/.git").is_dir() && zip.exists());
+        // el árbol cambió después del ZIP: no se completa y vuelve al workdir con todo
+        fs::rename(root.join("verified/proyecto"), &pending).unwrap();
+        fs::write(pending.join("nuevo"), "dato").unwrap();
+        assert!(resume_archive(&project, &zip, &pending, &root.join("verified/proyecto"), &ex, &|_| Ok(())).is_err());
+        assert_eq!(fs::read(project.join("nuevo")).unwrap(), b"dato");
+        assert!(zip.exists() && !pending.exists());
+        // sin ZIP solo se devuelve
+        fs::remove_file(&zip).unwrap();
+        fs::rename(&project, &pending).unwrap();
+        resume_archive(&project, &zip, &pending, &root.join("verified/proyecto"), &ex, &|_| Ok(())).unwrap();
+        assert!(project.join("nuevo").exists());
+        // con el destino ocupado no pisa nada
+        fs::rename(&project, &pending).unwrap();
+        fs::create_dir(&project).unwrap();
+        assert!(resume_archive(&project, &zip, &pending, &root.join("verified/proyecto"), &ex, &|_| Ok(())).is_err());
+        assert!(pending.join("nuevo").exists());
+    }
+
+    #[test]
+    fn restore_reuses_identical_leftover_staging_but_never_deletes_a_different_one() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for n in ["workdir", "vault", "pending"] { fs::create_dir(root.join(n)).unwrap(); }
+        let project = root.join("workdir/proyecto");
+        crate::engine::testutil::write(&project, "a", "1");
+        let zip = root.join("vault/proyecto.zip");
+        create_archive(&project, &zip).unwrap();
+        fs::remove_dir_all(&project).unwrap();
+        let stage = root.join("pending/proyecto.restaurar");
+        extract_to_staging(&zip, &stage).unwrap();
+        fs::write(stage.join("extra"), "?").unwrap();
+        assert!(restore_project(&zip, &project, &stage).is_err());
+        assert!(stage.join("extra").exists() && zip.exists() && !project.exists());
+        fs::remove_file(stage.join("extra")).unwrap();
+        restore_project(&zip, &project, &stage).unwrap();
+        assert_eq!(fs::read(project.join("a")).unwrap(), b"1");
+        assert!(!zip.exists());
     }
 
     #[test]
