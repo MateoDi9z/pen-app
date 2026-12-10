@@ -7,6 +7,7 @@ pub mod library;
 pub mod migration;
 pub mod setup;
 pub mod state;
+pub mod vault;
 pub mod worker;
 
 use commands::Core;
@@ -42,7 +43,11 @@ fn load_or_quarantine<T: Default>(data_dir: &Path, file: &str, what: &str, load:
 
 fn startup_reconcile(data: &Path, config: &mut Config, state: &mut State) -> engine::Result<Vec<String>> {
     migration::recover(data, config)?;
-    let notices = reconcile(config, state, data, true);
+    if vault::sync_archived(config) {
+        config.save(data)?;
+    }
+    let mut notices = reconcile(config, state, data, true);
+    notices.extend(vault::purge_verified(config));
     state.save(data)?;
     Ok(notices)
 }
@@ -84,6 +89,7 @@ pub fn run() {
             commands::migrate_drive,
             commands::archive_project,
             commands::restore_project,
+            commands::retry_vault_op,
             commands::set_theme,
             commands::save_project,
             commands::remove_project,

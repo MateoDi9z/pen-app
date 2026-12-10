@@ -50,6 +50,14 @@ export type ProjectView = {
   repos: RepoView[]
 }
 export type Theme = 'auto' | 'light' | 'dark'
+export type VaultItem = {
+  id: string
+  name: string
+  size: number
+  has_zip: boolean
+  pending: 'archivar' | 'restaurar' | null
+  pending_path: string | null
+}
 export type View = {
   first_run: boolean
   mac_root: string
@@ -58,7 +66,7 @@ export type View = {
   excludes: Excludes
   theme: Theme
   projects: ProjectView[]
-  vault: { id: string; name: string; size: number }[]
+  vault: VaultItem[]
   queue: JobInfo[]
   notices: string[]
 }
@@ -79,6 +87,7 @@ export const saveSettings = (macRoot: string, driveName: string, driveRoot: stri
   invoke<void>('save_settings', { macRoot, driveName, driveRoot, excludes })
 export const migrateDrive = () => invoke<void>('migrate_drive')
 export const archiveProject = (id: string) => invoke<void>('archive_project', { id })
+export const retryVaultOp = (id: string) => invoke<void>('retry_vault_op', { id })
 export const restoreProject = (id: string) => invoke<void>('restore_project', { id })
 export const setTheme = (theme: Theme) => invoke<void>('set_theme', { theme })
 export const saveProject = (id: string | null, name: string, dir: string, logoSrc: string | null) =>

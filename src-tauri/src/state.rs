@@ -96,6 +96,11 @@ pub fn reconcile(cfg: &Config, st: &mut State, data_dir: &Path, purge_staging: b
     let mut warns = Vec::new();
     let mut keep = std::collections::BTreeSet::new();
     for project in &cfg.projects {
+        if cfg.archived.contains(&project.id) {
+            // fuera de la biblioteca: se conserva el estado (snapshots incluidos) sin tocar nada
+            keep.extend(project.repos.iter().map(|r| repo_key(&project.id, &r.path)));
+            continue;
+        }
         let drive_connected = cfg.drives.iter().find(|d| d.id == project.drive_id).is_some_and(|d| d.root.is_dir());
         for repo in &project.repos {
             let key = repo_key(&project.id, &repo.path);
@@ -208,7 +213,7 @@ mod tests {
         let cfg = Config {
             mac_root: mac.clone(),
             drives: vec![Drive { id: "main".into(), name: "D".into(), root: drive.clone() }],
-            excludes: Default::default(), theme: Default::default(),
+            excludes: Default::default(), theme: Default::default(), archived: Default::default(),
             projects: vec![Project { id: "p".into(), name: "P".into(), logo: None, drive_id: "main".into(), dir: "P".into(),
                 repos: vec![Repo { path: "r".into(), name: None, steps: vec![], steps_in_worktrees: false }] }],
         };
@@ -271,6 +276,16 @@ mod tests {
         assert!(!f.data.join("logs/gone").exists() && !f.data.join("logs/viejo").exists());
         assert!(f.data.join("logs/p/r/setup.log").exists());
     }
+    #[test] fn reconcile_ignores_archived_projects_and_keeps_their_state() {
+        let mut f = fx();
+        f.cfg.archived.insert("p".into());
+        let mut st = st_with(Location::Drive);
+        let warns = reconcile(&f.cfg, &mut st, &f.data, false);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(st.repos[&repo_key("p", "r")].location, Location::Drive);
+        assert_eq!(st.repos[&repo_key("p", "r")].pending_clean, vec!["x".to_string()]);
+    }
+
     #[test] fn reconcile_without_purge_keeps_staging() {
         let f = fx();
         let inc = f.mac.join(".penapp/incoming");

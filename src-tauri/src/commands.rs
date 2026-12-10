@@ -98,23 +98,33 @@ pub struct VaultItem {
     pub id: String,
     pub name: String,
     pub size: u64,
+    pub has_zip: bool,
+    /// `archivar` o `restaurar` si quedó una operación cortada.
+    pub pending: Option<String>,
+    pub pending_path: Option<String>,
 }
 
-/// ZIPs de `penapp/vault` del pendrive conectado; si no se puede leer, la lista queda vacía.
+/// ZIPs y operaciones cortadas de `penapp/vault`; si no se puede leer, la lista queda vacía.
 fn vault_items(sh: &Shared) -> Vec<VaultItem> {
-    let Some(root) = sh.config.drives.first().map(|d| &d.root) else { return vec![] };
-    let Some(volume) = crate::drive::volume_of(root) else { return vec![] };
-    if root != &volume.join("penapp/workdir") { return vec![]; }
-    let Ok(dir) = std::fs::read_dir(volume.join("penapp/vault")) else { return vec![] };
-    let mut items: Vec<VaultItem> = dir.flatten().filter_map(|e| {
-        let meta = e.metadata().ok().filter(|m| m.is_file())?;
-        let name = e.file_name().into_string().ok()?;
-        let id = name.strip_suffix(".zip").filter(|id| !id.starts_with('.'))?.to_string();
-        let shown = sh.config.projects.iter().find(|p| p.id == id).map_or_else(|| id.clone(), |p| p.name.clone());
-        Some(VaultItem { id, name: shown, size: meta.len() })
-    }).collect();
-    items.sort_by(|a, b| a.name.cmp(&b.name));
-    items
+    let Some(drive) = sh.config.drives.first() else { return vec![] };
+    let Some((_, vault)) = crate::vault::layout(&sh.config, &drive.id) else { return vec![] };
+    let name_of = |id: &str| sh.config.projects.iter().find(|p| p.id == id).map_or_else(|| id.to_string(), |p| p.name.clone());
+    let mut items: BTreeMap<String, VaultItem> = BTreeMap::new();
+    let item = |id: &str| VaultItem { id: id.into(), name: name_of(id), size: 0, has_zip: false, pending: None, pending_path: None };
+    for e in std::fs::read_dir(&vault).into_iter().flatten().flatten() {
+        let Some(meta) = e.metadata().ok().filter(|m| m.is_file()) else { continue };
+        let Some(id) = e.file_name().into_string().ok().and_then(|n| n.strip_suffix(".zip").filter(|i| !i.starts_with('.')).map(String::from)) else { continue };
+        let it = items.entry(id.clone()).or_insert_with(|| item(&id));
+        (it.size, it.has_zip) = (meta.len(), true);
+    }
+    for e in std::fs::read_dir(vault.join(".penapp-pending")).into_iter().flatten().flatten() {
+        let Ok(name) = e.file_name().into_string() else { continue };
+        let Some((id, kind)) = name.rsplit_once('.').filter(|(_, k)| matches!(*k, "archivar" | "restaurar")) else { continue };
+        let it = items.entry(id.into()).or_insert_with(|| item(id));
+        it.pending = Some(kind.into());
+        it.pending_path = Some(e.path().to_string_lossy().into_owned());
+    }
+    items.into_values().collect()
 }
 
 fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec<String>) -> Result<View, String> {
@@ -125,6 +135,7 @@ fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec
     let projects = c
         .projects
         .iter()
+        .filter(|p| !c.archived.contains(&p.id))
         .map(|p| ProjectView {
             id: p.id.clone(),
             name: p.name.clone(),
@@ -193,11 +204,11 @@ fn migration_preflight(sh: &Shared) -> Result<(), String> {
     Ok(())
 }
 
-fn no_vault_pending(dir: &Path, id: &str) -> Result<(), String> {
-    for suffix in ["archivar", "restaurar"] {
+fn no_vault_pending(dir: &Path, id: &str, suffixes: &[&str]) -> Result<(), String> {
+    for suffix in suffixes {
         let path = dir.join(format!("{id}.{suffix}"));
         match std::fs::symlink_metadata(&path) {
-            Ok(_) => return Err(format!("Hay una operación pendiente en {}: revisala antes de continuar.", path.display())),
+            Ok(_) => return Err(format!("Hay una operación pendiente en {}: usá Reintentar en Vault.", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("No pude comprobar {}: {e}", path.display())),
         }
@@ -260,6 +271,28 @@ fn vault_common(core: &Core, sh: &Shared) -> Result<(), String> {
     migration_preflight(sh)
 }
 
+/// Tras un archivado confirmado: libera el árbol verificado (si falla solo avisa, el ZIP ya está),
+/// marca el proyecto como archivado y lo saca de la biblioteca.
+fn finish_archive(core: &Core, sh: &mut Shared, id: &str, verified: &Path) -> Result<(), String> {
+    if let Err(e) = crate::engine::vault::purge_verified(verified, id) {
+        core.notice(format!("Archivado, pero no pude liberar el espacio de {}: {e}. Se purga al reiniciar con el pendrive.", verified.join(id).display()));
+    }
+    sh.config.archived.insert(id.into());
+    sh.config.save(&sh.data_dir).map_err(|e| format!("Archivado, pero no pude guardar la config ({e}); se corrige al reiniciar."))?;
+    resync(core, sh)
+}
+
+fn resync(core: &Core, sh: &mut Shared) -> Result<(), String> {
+    let warnings = reconcile(&sh.config, &mut sh.state, &sh.data_dir, false);
+    sh.state.save(&sh.data_dir).map_err(s)?;
+    notify_repos(core, warnings);
+    Ok(())
+}
+
+fn archive_check(p: &Path) -> Result<(), crate::engine::EngineError> {
+    no_external_activity(p).map_err(crate::engine::EngineError::Invalid)
+}
+
 /// Mueve el proyecto completo del pendrive a un ZIP en `penapp/vault`.
 pub fn archive_vault(core: &Core, id: &str) -> Result<(), String> {
     let _gate = core.migration_gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -268,31 +301,54 @@ pub fn archive_vault(core: &Core, id: &str) -> Result<(), String> {
         let paths = vault_paths(sh, id)?;
         no_external_activity(&paths.project)?;
         let (pending, verified) = crate::engine::vault::staging_dirs(&paths.vault).map_err(s)?;
-        no_vault_pending(&pending, id)?;
+        no_vault_pending(&pending, id, &["archivar", "restaurar"])?;
         crate::engine::vault::archive_project_checked(
             &paths.project, &paths.archive, &pending.join(format!("{id}.archivar")), &verified.join(id),
-            &sh.config.excludes, &|p| no_external_activity(p).map_err(crate::engine::EngineError::Invalid),
+            &sh.config.excludes, &archive_check,
         ).map_err(s)?;
-        let warnings = reconcile(&sh.config, &mut sh.state, &sh.data_dir, false);
-        sh.state.save(&sh.data_dir).map_err(s)?;
-        notify_repos(core, warnings);
-        Ok(())
+        finish_archive(core, sh, id, &verified)
     })
 }
 
-/// Restaura el ZIP al workdir del pendrive y recién entonces lo retira.
+fn restore_in(core: &Core, sh: &mut Shared, id: &str) -> Result<(), String> {
+    let paths = vault_paths(sh, id)?;
+    let (pending, _) = crate::engine::vault::staging_dirs(&paths.vault).map_err(s)?;
+    no_vault_pending(&pending, id, &["archivar"])?;
+    crate::engine::vault::restore_project(&paths.archive, &paths.project, &pending.join(format!("{id}.restaurar"))).map_err(s)?;
+    if sh.config.archived.remove(id) {
+        sh.config.save(&sh.data_dir).map_err(|e| format!("Restaurado, pero no pude guardar la config ({e}); se corrige al reiniciar."))?;
+    }
+    resync(core, sh)
+}
+
+/// Restaura al workdir del pendrive y recién entonces retira el ZIP.
 pub fn restore_vault(core: &Core, id: &str) -> Result<(), String> {
     let _gate = core.migration_gate.lock().unwrap_or_else(|e| e.into_inner());
     core.worker.with_idle(|sh| {
         vault_common(core, sh)?;
+        restore_in(core, sh, id)
+    })
+}
+
+/// Reanuda una operación cortada: un archivado se completa o vuelve al workdir; una restauración se retoma.
+pub fn retry_vault(core: &Core, id: &str) -> Result<(), String> {
+    let _gate = core.migration_gate.lock().unwrap_or_else(|e| e.into_inner());
+    core.worker.with_idle(|sh| {
+        vault_common(core, sh)?;
         let paths = vault_paths(sh, id)?;
-        let (pending, _) = crate::engine::vault::staging_dirs(&paths.vault).map_err(s)?;
-        no_vault_pending(&pending, id)?;
-        crate::engine::vault::restore_project(&paths.archive, &paths.project, &pending.join(format!("{id}.restaurar"))).map_err(s)?;
-        let warnings = reconcile(&sh.config, &mut sh.state, &sh.data_dir, false);
-        sh.state.save(&sh.data_dir).map_err(s)?;
-        notify_repos(core, warnings);
-        Ok(())
+        let (pending, verified) = crate::engine::vault::staging_dirs(&paths.vault).map_err(s)?;
+        let cut = pending.join(format!("{id}.archivar"));
+        if std::fs::symlink_metadata(&cut).is_ok() {
+            crate::engine::vault::resume_archive(&paths.project, &paths.archive, &cut, &verified.join(id), &sh.config.excludes, &archive_check).map_err(s)?;
+            if paths.archive.is_file() && std::fs::symlink_metadata(&paths.project).is_err() {
+                return finish_archive(core, sh, id, &verified);
+            }
+            return resync(core, sh);
+        }
+        if std::fs::symlink_metadata(pending.join(format!("{id}.restaurar"))).is_ok() || paths.archive.is_file() {
+            return restore_in(core, sh, id);
+        }
+        Err("No hay ninguna operación pendiente de este proyecto.".into())
     })
 }
 
@@ -665,8 +721,12 @@ pub fn on_volumes_changed(core: &Core) {
             core.notice("Hay una migración pendiente: no se reconciliaron los repos.".into());
             return;
         }
-        let warns = reconcile(&sh.config, &mut sh.state, &sh.data_dir, false);
-        let mut warns = warns;
+        let mut synced = vec![];
+        if crate::vault::sync_archived(&mut sh.config) {
+            synced.extend(sh.config.save(&sh.data_dir).err().map(|e| e.to_string()));
+        }
+        let mut warns = reconcile(&sh.config, &mut sh.state, &sh.data_dir, false);
+        warns.extend(synced);
         if let Err(e) = sh.state.save(&sh.data_dir) {
             warns.push(e.to_string());
         }
@@ -766,6 +826,11 @@ pub async fn migrate_drive(core: Cx<'_>) -> Result<(), String> {
 #[tauri::command]
 pub async fn archive_project(core: Cx<'_>, id: String) -> Result<(), String> {
     blocking_any(core, move |c| archive_vault(c, &id)).await
+}
+
+#[tauri::command]
+pub async fn retry_vault_op(core: Cx<'_>, id: String) -> Result<(), String> {
+    blocking_any(core, move |c| retry_vault(c, &id)).await
 }
 
 #[tauri::command]
@@ -1265,8 +1330,9 @@ mod tests {
     fn vault_preflight_refuses_previous_pending_operation() {
         let t = tempfile::tempdir().unwrap();
         fs::create_dir(t.path().join("p.archivar")).unwrap();
-        assert!(no_vault_pending(t.path(), "p").is_err());
-        assert!(no_vault_pending(t.path(), "otro").is_ok());
+        assert!(no_vault_pending(t.path(), "p", &["archivar"]).is_err());
+        assert!(no_vault_pending(t.path(), "p", &["restaurar"]).is_ok());
+        assert!(no_vault_pending(t.path(), "otro", &["archivar"]).is_ok());
     }
 
     #[test]
@@ -1283,7 +1349,7 @@ mod tests {
             mac_root: mac.clone(),
             drives: vec![Drive { id: "main".into(), name: "D".into(), root: drive.clone() }],
             excludes: Default::default(),
-            theme: Default::default(),
+            theme: Default::default(), archived: Default::default(),
             projects: vec![Project { id: "p".into(), name: "P".into(), logo: None, drive_id: "main".into(), dir: "P".into(),
                 repos: vec![Repo { path: "r".into(), name: None, steps: vec![], steps_in_worktrees: false }] }],
         };

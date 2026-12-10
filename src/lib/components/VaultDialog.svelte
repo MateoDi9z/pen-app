@@ -1,6 +1,6 @@
 <script lang="ts">
   import { ask } from '@tauri-apps/plugin-dialog'
-  import { restoreProject } from '../api'
+  import { restoreProject, retryVaultOp } from '../api'
   import { humanBytes } from '../format'
   import { refresh, store } from '../store.svelte'
   import Modal from './Modal.svelte'
@@ -22,6 +22,19 @@
       refresh()
     }
   }
+
+  async function retry(id: string) {
+    busy = id
+    error = ''
+    try {
+      await retryVaultOp(id)
+    } catch (e) {
+      error = String(e)
+    } finally {
+      busy = null
+      refresh()
+    }
+  }
 </script>
 
 <Modal title="Vault" onclose={close}>
@@ -29,9 +42,19 @@
     {#each store.view.vault as z (z.id)}
       <div class="row">
         <span class="grow">{z.name}</span>
-        <span class="muted">{humanBytes(z.size)}</span>
-        <button disabled={busy !== null} onclick={() => restore(z.id, z.name)}>{busy === z.id ? 'Restaurando…' : 'Restaurar'}</button>
+        {#if z.has_zip}<span class="muted">{humanBytes(z.size)}</span>{/if}
+        {#if z.pending}
+          <button disabled={busy !== null} onclick={() => retry(z.id)}>{busy === z.id ? 'Reintentando…' : 'Reintentar'}</button>
+        {:else}
+          <button disabled={busy !== null} onclick={() => restore(z.id, z.name)}>{busy === z.id ? 'Restaurando…' : 'Restaurar'}</button>
+        {/if}
       </div>
+      {#if z.pending}
+        <p class="muted">
+          {z.pending === 'archivar' ? 'Un archivado quedó a medias' : 'Una restauración quedó a medias'}: los datos siguen en {z.pending_path}.
+          Reintentar lo completa o, si no puede, deja todo donde estaba sin borrar nada.
+        </p>
+      {/if}
     {/each}
   {:else}
     <p class="muted">No hay proyectos archivados.</p>

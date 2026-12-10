@@ -410,7 +410,7 @@ mod tests {
         let config = Config {
             mac_root: mac.clone(),
             drives: vec![Drive { id: "main".into(), name: "Pendrive".into(), root: drive.clone() }],
-            excludes: Default::default(), theme: Default::default(),
+            excludes: Default::default(), theme: Default::default(), archived: Default::default(),
             projects: vec![Project {
                 id: "p".into(),
                 name: "P".into(),

@@ -459,9 +459,20 @@ La elección del volumen en bienvenida todavía no está implementada.
   ningún worktree fuera del proyecto y ningún proceso con archivos abiertos ahí. Se crea el ZIP
   (temporal + rename sin pisar, verificado en streaming contra el origen), se mueve el proyecto
   entero con `renameatx_np(EXCL)` a un staging propio del mismo volumen (`.penapp-pending`), se
-  re-verifica contra el ZIP y recién ahí pasa a `.penapp-verified`. Nada se borra: ese árbol
-  verificado queda retenido para purga posterior (todavía no hay botón de purga). Si algo falla, el
-  proyecto vuelve a su lugar sin pisar nada; si no puede, se avisa dónde quedó.
+  re-verifica contra el ZIP y recién ahí pasa a `.penapp-verified`. Confirmado eso, se borra ese
+  árbol (`purge_verified`: solo hijos de `.penapp-verified`, con las guardas de `remove_tree`, sin
+  seguir symlinks); si el borrado falla, solo se avisa con la ruta (el ZIP ya está). Al arrancar con
+  el pendrive montado se vacía `.penapp-verified` igual que `trash`; `.penapp-pending` nunca se
+  purga. Si algo falla, el proyecto vuelve a su lugar sin pisar nada; si no puede, se avisa dónde quedó.
+- Un proyecto archivado se marca en `config.archived` (ids; escritura atómica): sale de la biblioteca
+  y de `reconcile`, pero se conservan su config, estado y fotos. Restaurar lo desmarca. Si el corte
+  fue entre el ZIP y la config, al arrancar (o al montar) ZIP presente + carpeta ausente lo marca, y
+  sin ZIP + carpeta presente lo desmarca. ZIP y carpeta a la vez no se decide solo.
+- Operaciones cortadas: `<id>.archivar` / `<id>.restaurar` en `.penapp-pending` aparecen en el diálogo
+  Vault con *Reintentar*. Un archivado cortado recalcula los excluidos (seguro: se verifica byte a
+  byte contra el ZIP), completa o devuelve el árbol al workdir sin pisar; sin ZIP solo lo devuelve.
+  Una restauración reusa el staging solo si es idéntico al ZIP y nunca lo borra: si difiere, avisa
+  con la ruta.
 - Solo se omiten del ZIP directorios de `excludes` sin archivos versionados (`tracked_under`), sin
   `.git` anidado y fuera de `.git`; nunca archivos sueltos. El mismo conjunto filtra la verificación
   del origen; el staging extraído se verifica sin filtro.
@@ -534,7 +545,7 @@ Del motor, con carpetas temporales (Mac y pendrive simulados), como mínimo:
 
 - Gestor de `.env` / secretos.
 - Vault: archivado comprimido de proyectos fríos en el pendrive (estado `Archivado`).
-  Falta: purga del árbol verificado, archivado automático por antigüedad y reanudar un archivado
-  cortado desde la app (hoy se avisa y las operaciones nuevas no pisan el staging).
+  Falta: archivado automático por antigüedad y un flujo para ZIP + proyecto presentes sin staging
+  (corte entre crear el ZIP y mover el proyecto).
 - Varios pendrives (columna derecha por disco o pestañas).
 - "Guardar en el pendrive sin devolver".
