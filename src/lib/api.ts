@@ -76,6 +76,7 @@ export type Event =
 export const getView = () => invoke<View>('get_view')
 export const saveSettings = (macRoot: string, driveName: string, driveRoot: string, excludes: Excludes) =>
   invoke<void>('save_settings', { macRoot, driveName, driveRoot, excludes })
+export const migrateDrive = () => invoke<void>('migrate_drive')
 export const setTheme = (theme: Theme) => invoke<void>('set_theme', { theme })
 export const saveProject = (id: string | null, name: string, dir: string, logoSrc: string | null) =>
   invoke<string>('save_project', { id, name, dir, logoSrc })

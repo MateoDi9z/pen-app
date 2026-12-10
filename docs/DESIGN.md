@@ -34,8 +34,7 @@ traer/devolver un repo, varios o todos.
 ## 3. Fuera de alcance en v1 (para después)
 
 - **Gestor de `.env` / secretos.** En v1 los `.env` viajan como cualquier archivo.
-- **Compresión / archivado** de proyectos que no se usan seguido. El estado de un repo se modela
-  como enum para poder sumar `Archivado` después sin reescribir.
+- **Compresión / archivado** de proyectos que no se usan seguido: Vault todavía no está implementado.
 - **Varios pendrives.** El modelo ya guarda una lista de discos y cada proyecto apunta a uno; la UI
   de v1 muestra uno solo.
 - Botón "guardar en el pendrive sin devolver" (backup a mitad del día). Sale casi gratis con el
@@ -444,6 +443,14 @@ En `~/Library/Application Support/<identifier>/`:
 - `state.json`: estado de cada repo.
 - `snapshots/<proyecto>/<repo>/snapshot.json`: fotos (el repo puede ser una ruta anidada o `.`).
 - `logos/`, `logs/<proyecto>/<repo>/setup.log`.
+- `migration.json`: intención de migración pendiente, con rutas, identidad y worktrees internos.
+
+En Ajustes se puede migrar explícitamente la raíz anterior completa a `penapp/workdir`, en el mismo
+volumen, y se prepara `penapp/vault`. El intent se guarda antes del rename y un marcador identifica
+el árbol movido; al arrancar se repara y se adopta solo el destino identificado. Si no se puede
+comprobar, se conserva el intent y no se reconcilia ni se purga staging. Se bloquean préstamos,
+copias en ambos lados, trabajos y preparaciones. Los worktrees fuera de su repo bloquean la migración.
+El archivado ZIP y la elección del volumen en bienvenida todavía no están implementados.
 
 **Ir y volver no deja nada.** La foto y el log de un repo existen solo mientras está en la Mac: se
 borran juntos cuando deja de estarlo (devolver, "quedarme con la del pendrive", o si su copia
@@ -506,6 +513,6 @@ Del motor, con carpetas temporales (Mac y pendrive simulados), como mínimo:
 ## 24. Futuro
 
 - Gestor de `.env` / secretos.
-- Archivado comprimido de proyectos fríos en el pendrive (estado `Archivado`).
+- Vault: archivado comprimido de proyectos fríos en el pendrive (estado `Archivado`).
 - Varios pendrives (columna derecha por disco o pestañas).
 - "Guardar en el pendrive sin devolver".

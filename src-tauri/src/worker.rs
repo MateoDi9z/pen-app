@@ -109,6 +109,15 @@ impl Worker {
     pub fn queue(&self) -> Vec<JobInfo> {
         self.0.lock_q().list()
     }
+
+    pub fn with_idle<T>(&self, f: impl FnOnce(&mut Shared) -> Result<T, String>) -> Result<T, String> {
+        let q = self.0.lock_q();
+        if !q.list().is_empty() {
+            return Err("Hay traslados o limpiezas en curso.".into());
+        }
+        let mut shared = self.0.lock_shared();
+        f(&mut shared)
+    }
 }
 
 impl Drop for Worker {

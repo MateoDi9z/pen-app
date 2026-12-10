@@ -4,6 +4,7 @@ pub mod drive;
 pub mod engine;
 pub mod events;
 pub mod library;
+pub mod migration;
 pub mod setup;
 pub mod state;
 pub mod worker;
@@ -39,6 +40,13 @@ fn load_or_quarantine<T: Default>(data_dir: &Path, file: &str, what: &str, load:
     })
 }
 
+fn startup_reconcile(data: &Path, config: &mut Config, state: &mut State) -> engine::Result<Vec<String>> {
+    migration::recover(data, config)?;
+    let notices = reconcile(config, state, data, true);
+    state.save(data)?;
+    Ok(notices)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -48,20 +56,20 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             let mut notices = Vec::new();
-            let config: Config = load_or_quarantine(&data_dir, "config.json", "la config", Config::load, &mut notices);
+            let mut config: Config = load_or_quarantine(&data_dir, "config.json", "la config", Config::load, &mut notices);
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_theme(commands::native_theme(config.theme)); // cosmético: si falla, queda el del sistema
             }
             let mut state: State = load_or_quarantine(&data_dir, "state.json", "el estado", State::load, &mut notices);
-            notices.extend(reconcile(&config, &mut state, &data_dir, true));
-            if let Err(e) = state.save(&data_dir) {
-                notices.push(e.to_string());
+            match startup_reconcile(&data_dir, &mut config, &mut state) {
+                Ok(warnings) => notices.extend(warnings),
+                Err(e) => notices.push(format!("Migración pendiente: {e}")),
             }
             let sink: Arc<dyn Sink> = Arc::new(TauriSink(app.handle().clone()));
             let setup = Arc::new(SetupQueue::start(None, data_dir.join("logs"), sink.clone()));
             let shared = Arc::new(Mutex::new(Shared { data_dir, config, state }));
             let worker = Worker::start(shared.clone(), sink.clone(), setup.clone());
-            let core = Arc::new(Core { shared, worker, setup, sink, notices: Mutex::new(notices), watcher: Mutex::new(None) });
+            let core = Arc::new(Core { shared, worker, setup, sink, notices: Mutex::new(notices), watcher: Mutex::new(None), migration_gate: Mutex::new(()) });
             let c = core.clone();
             match drive::watch_volumes(move || commands::on_volumes_changed(&c)) {
                 Ok(w) => *core.watcher.lock().unwrap_or_else(|e| e.into_inner()) = Some(w),
@@ -73,6 +81,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_view,
             commands::save_settings,
+            commands::migrate_drive,
             commands::set_theme,
             commands::save_project,
             commands::remove_project,
