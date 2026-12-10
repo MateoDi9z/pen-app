@@ -281,7 +281,7 @@ impl Inner {
             Err(m) => return err(m),
         };
         if cx.stored.as_ref().is_some_and(|s| s.location == Location::Mac) && !cx.p.mac.exists() {
-            return err(format!("Falta la copia de la Mac. Revisá las carpetas de recuperación en {} antes de continuar.", cx.p.mac_root.join(".penapp").display()));
+            return err(format!("Falta la copia de la Mac. Revisá {} y abrí la app para recuperar el repo antes de continuar.", cx.p.mac_root.join(".penapp/rescate").display()));
         }
         if !cx.p.drive_root.is_dir() {
             return match job.kind {

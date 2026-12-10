@@ -155,7 +155,8 @@ Un repo que existe solo en la Mac (creado ahí) es `EnMac` con foto vacía: devo
   si hay residuos de recuperación: se conserva el estado y la foto para revisión.
 - repos que ya no están en la config se olvidan (estado y foto), **salvo los `EnMac`**: una config
   apartada por dañada no puede borrar la foto de un repo prestado.
-- No se purgan automáticamente `incoming/`, `rescate/` ni la papelera antigua al arrancar.
+- Con el lock y todos los discos conectados se limpian `incoming/` y
+  `trash/verified/`; nunca se purgan automáticamente `rescate/` ni la papelera antigua.
 
 ## 9. Traer (pendrive → Mac)
 

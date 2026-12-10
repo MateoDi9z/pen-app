@@ -122,7 +122,7 @@ impl Runtime {
         if !data.join("config.json").is_file() { return Err(io::Error::other("PENAPP todavía no está configurado.")); }
         let config = Config::load(data).map_err(io::Error::other)?;
         let mut state = State::load(data).map_err(io::Error::other)?;
-        let notices = reconcile(&config, &mut state, data, false);
+        let notices = reconcile(&config, &mut state, data, true);
         state.save(data).map_err(io::Error::other)?;
         Self::from_loaded(owner, data.to_path_buf(), config, state, sink, notices)
     }
@@ -227,7 +227,12 @@ fn handle_inner(core: &Arc<Core>, message: &str) -> Result<String, String> {
     let after_mac = free_bytes(&paths.mac_root).ok();
     let after_drive = free_bytes(&paths.drive_root).ok();
     let space = |n: Option<u64>| n.map(human_bytes).unwrap_or_else(|| "desconocido".into());
-    let mut text = format!("Ruta Mac: {}\nLibres Mac: {} → {}; disco: {} → {}", paths.mac.display(), space(before_mac), space(after_mac), space(before_drive), space(after_drive));
+    let location = if action == "return" && matches!(result, JobResult::Ok) {
+        format!("Devuelto: {}", paths.drive.display())
+    } else {
+        format!("Ruta Mac: {}", paths.mac.display())
+    };
+    let mut text = format!("{location}\nLibres Mac: {} → {}; disco: {} → {}", space(before_mac), space(after_mac), space(before_drive), space(after_drive));
     for notice in core.notices.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         text.push_str(&format!("\nAviso: {notice}"));
     }

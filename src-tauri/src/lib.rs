@@ -62,7 +62,7 @@ pub fn run() {
                 let _ = w.set_theme(commands::native_theme(config.theme)); // cosmético: si falla, queda el del sistema
             }
             let mut state: State = load_or_quarantine(&data_dir, "state.json", "el estado", State::load, &mut notices);
-            notices.extend(reconcile(&config, &mut state, &data_dir, false));
+            notices.extend(reconcile(&config, &mut state, &data_dir, true));
             if let Err(e) = state.save(&data_dir) {
                 notices.push(e.to_string());
             }

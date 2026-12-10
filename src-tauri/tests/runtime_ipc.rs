@@ -44,18 +44,33 @@ fn headless_restart_preserves_unverified_trash() {
     std::fs::create_dir_all(&drive).unwrap();
     std::fs::create_dir_all(drive.join("P/r")).unwrap();
     std::fs::write(trash.join("archivo"), "único").unwrap();
-    Config { mac_root: mac, drives: vec![Drive { id: "d".into(), name: "USB".into(), root: drive }],
+    let incoming = mac.join(".penapp/incoming/interrumpido");
+    let verified = mac.join(".penapp/trash/verified/terminado");
+    let rescue = mac.join(".penapp/rescate/copia");
+    for path in [&incoming, &verified, &rescue] { std::fs::create_dir_all(path).unwrap(); }
+    std::fs::write(rescue.join("archivo"), "rescate").unwrap();
+    Config { mac_root: mac.clone(), drives: vec![Drive { id: "d".into(), name: "USB".into(), root: drive }],
         projects: vec![Project { id: "p".into(), name: "P".into(), logo: None, drive_id: "d".into(), dir: "P".into(),
             repos: vec![Repo { path: "r".into(), name: None, steps: vec![], steps_in_worktrees: false }] }], ..Config::default() }.save(&data).unwrap();
     let mut state = State::default();
     state.repos.insert("p/r".into(), RepoState { location: Location::Mac, pending_clean: vec![] });
     state.save(&data).unwrap();
+    penapp_lib::state::save_snapshot(&data, "p", "r", &Default::default()).unwrap();
+    let snapshot = data.join("snapshots/p/r/snapshot.json");
+    let original_snapshot = std::fs::read(&snapshot).unwrap();
     let owner = Owner::try_acquire(&data).unwrap().unwrap();
     let runtime = Runtime::headless(&owner, &data, Arc::new(Quiet)).unwrap();
     assert_eq!(std::fs::read_to_string(trash.join("archivo")).unwrap(), "único");
+    assert_eq!(std::fs::read_to_string(rescue.join("archivo")).unwrap(), "rescate");
+    assert!(!incoming.exists() && !verified.exists());
     assert_eq!(State::load(&data).unwrap().repos["p/r"].location, Location::Mac);
     let reply: penapp_lib::runtime::Reply = serde_json::from_str(&penapp_lib::runtime::handle(&runtime.core, "bring\np/r".into())).unwrap();
-    assert!(!reply.ok && reply.message.contains("recuperación"));
+    assert!(!reply.ok && reply.message.contains(".penapp/rescate") && reply.message.contains("app"));
+    assert!(!mac.join("P/r").exists());
+    runtime.core.worker.enqueue(penapp_lib::events::JobKind::Bring, penapp_lib::events::RepoKey { project: "p".into(), repo: "r".into() }).unwrap();
+    runtime.wait_idle();
+    assert!(!mac.join("P/r").exists());
+    assert_eq!(std::fs::read(snapshot).unwrap(), original_snapshot);
     assert_eq!(std::fs::read_to_string(trash.join("archivo")).unwrap(), "único");
 }
 

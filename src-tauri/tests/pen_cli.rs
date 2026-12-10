@@ -184,8 +184,49 @@ fn headless_bring_and_return_roundtrip() {
         .set_times(std::fs::FileTimes::new().set_modified(mtime)).unwrap();
     let out = pen(t.path(), t.path(), &["return", "p/."]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Devuelto") && text.contains(&drive.join("P").display().to_string()), "{text}");
     assert_eq!(std::fs::read_to_string(drive.join("P/file")).unwrap(), "editado");
     assert!(!mac.join("P").exists());
+}
+
+#[test]
+fn status_shows_vault_for_disconnected_workdir() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("Library/Application Support/com.penapp.desktop");
+    std::fs::create_dir_all(&data).unwrap();
+    let workdir = t.path().join("disco/penapp/workdir");
+    let config = serde_json::json!({"mac_root":t.path(), "drives":[{"id":"d","name":"USB","root":workdir}, {"id":"e","name":"USB 2","root":workdir}]});
+    std::fs::write(data.join("config.json"), config.to_string()).unwrap();
+    let out = pen(t.path(), t.path(), &["status"]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains(&t.path().join("disco/penapp/vault").display().to_string()), "{text}");
+    assert_eq!(text.matches("Vault:").count(), 1);
+    assert!(text.contains("desconectado"));
+}
+
+#[test]
+fn init_uses_shell_path_and_ignores_git_environment() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("repo");
+    let other = t.path().join("other");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    for dir in [&repo, &other] {
+        assert!(Command::new("/usr/bin/git").args(["init", "-q"]).env("HOME", t.path()).current_dir(dir).status().unwrap().success());
+    }
+    let shell = t.path().join("shell");
+    std::fs::write(&shell, "#!/bin/sh\nprintf '__PENAPP__/usr/bin:/bin__PENAPP__'\n").unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_penapp")).args(["--pen", "init"])
+        .env("HOME", t.path()).env("SHELL", &shell).env("PATH", "/no-existe")
+        .env("GIT_DIR", other.join(".git")).env("GIT_WORK_TREE", &other)
+        .current_dir(&repo).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(repo.join("AGENTS.md").is_file());
+    assert!(!other.join("AGENTS.md").exists());
 }
 
 #[test]

@@ -75,6 +75,8 @@ fn report(result: std::io::Result<String>) -> Result<(), String> {
 
 fn init(cwd: &Path, data: &Path) -> Result<(), String> {
     let out = std::process::Command::new("git").args(["rev-parse", "--show-toplevel"])
+        .env("PATH", crate::setup::resolve_shell_path())
+        .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_COMMON_DIR")
         .current_dir(cwd).output().map_err(|e| format!("No pude ejecutar git: {e}"))?;
     if !out.status.success() { return Err("No estás en un checkout Git local.".into()); }
     let root = PathBuf::from(std::str::from_utf8(&out.stdout).map_err(|e| e.to_string())?.trim_end_matches('\n'))
@@ -160,6 +162,7 @@ fn list(data: &Path, filter: Option<&String>) -> Result<(), String> {
 fn status(data: &Path) -> Result<(), String> {
     let config = load_config(data)?;
     let mut devices = std::collections::HashSet::new();
+    let mut vaults = std::collections::HashSet::new();
     if let Ok(meta) = std::fs::metadata("/") { devices.insert(meta.dev()); }
     let free = free_bytes(&config.mac_root).or_else(|_| free_bytes(Path::new("/"))).map_err(|e| e.to_string())?;
     println!("Mac: {} libres; raíz {}", human_bytes(free), config.mac_root.display());
@@ -168,6 +171,10 @@ fn status(data: &Path) -> Result<(), String> {
         match free_bytes(&drive.root) {
             Ok(n) => println!("{}: {} libres; raíz {}", drive.name, human_bytes(n), drive.root.display()),
             Err(_) => println!("{}: desconectado o carpeta ausente; raíz {}", drive.name, drive.root.display()),
+        }
+        if drive.root.ends_with("penapp/workdir") && let Some(parent) = drive.root.parent() {
+            let vault = parent.join("vault");
+            if vaults.insert(vault.clone()) { println!("Vault: {}", vault.display()); }
         }
     }
     if let Ok(entries) = std::fs::read_dir("/Volumes") {
