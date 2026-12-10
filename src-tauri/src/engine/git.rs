@@ -59,11 +59,16 @@ fn git_failed(out: &std::process::Output) -> EngineError {
 /// apunten a `repo`. No usa `git worktree repair`: ese también reescribe worktrees de afuera del repo.
 /// Sigue con los demás si uno falla y al final devuelve todos los errores juntos (`<wt>: <motivo>`).
 pub fn repair_worktrees(repo: &Path, worktrees: &[String]) -> Result<()> {
+    repair_worktrees_with(repo, worktrees, &|| Ok(()))
+}
+
+/// Como `repair_worktrees`, pero `check` corre antes de cada escritura (ej. que el volumen siga montado).
+pub fn repair_worktrees_with(repo: &Path, worktrees: &[String], check: &dyn Fn() -> Result<()>) -> Result<()> {
     if worktrees.is_empty() || !repo.join(".git").is_dir() {
         return Ok(());
     }
     let errs: Vec<String> =
-        worktrees.iter().filter_map(|wt| repair_one(repo, wt).err().map(|e| format!("{wt}: {e}"))).collect();
+        worktrees.iter().filter_map(|wt| repair_one(repo, wt, check).err().map(|e| format!("{wt}: {e}"))).collect();
     if errs.is_empty() { Ok(()) } else { Err(EngineError::Invalid(errs.join("; "))) }
 }
 
@@ -73,7 +78,7 @@ pub fn relink_warning(repo: &Path, err: &EngineError, fix: &str) -> String {
     format!("No pude arreglar el enlace de estos worktrees de {}: {err}. No los uses así: {fix}.", repo.display())
 }
 
-fn repair_one(repo: &Path, wt: &str) -> Result<()> {
+fn repair_one(repo: &Path, wt: &str, check: &dyn Fn() -> Result<()>) -> Result<()> {
     check_rel(wt)?;
     let link = repo.join(wt).join(".git");
     guard(&link, repo)?;
@@ -97,7 +102,9 @@ fn repair_one(repo: &Path, wt: &str) -> Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).at(&back),
         _ => {}
     }
+    check()?;
     write_atomic(&link, format!("gitdir: {}\n", admin.display()).as_bytes())?;
+    check()?;
     write_atomic(&back, format!("{}\n", link.display()).as_bytes())
 }
 
@@ -198,6 +205,21 @@ mod tests {
         let r = repair_worktrees(&repo, &[".worktrees/otro".to_string(), ".worktrees/wt".to_string()]);
         assert!(matches!(&r, Err(EngineError::Invalid(m)) if m.contains(".worktrees/otro")), "{r:?}");
         assert_eq!(fs::read_to_string(repo.join(".worktrees/otro/.git")).unwrap(), "gitdir: /x/.git/worktrees/otro\n");
+        assert_eq!(common_dir(&repo.join(".worktrees/wt")), repo.join(".git"));
+    }
+
+    #[test]
+    fn repair_writes_nothing_when_the_check_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = fs::canonicalize(tmp.path()).unwrap().join("repo");
+        repo_with_worktree(&repo);
+        let broken = "gitdir: /no/existe/.git/worktrees/wt\n";
+        write(&repo, ".worktrees/wt/.git", broken);
+        let gone = || Err(EngineError::Invalid("El pendrive ya no está montado.".into()));
+        let r = repair_worktrees_with(&repo, &[".worktrees/wt".to_string()], &gone);
+        assert!(matches!(&r, Err(EngineError::Invalid(m)) if m.contains("montado")), "{r:?}");
+        assert_eq!(fs::read_to_string(repo.join(".worktrees/wt/.git")).unwrap(), broken);
+        repair_worktrees(&repo, &[".worktrees/wt".to_string()]).unwrap();
         assert_eq!(common_dir(&repo.join(".worktrees/wt")), repo.join(".git"));
     }
 

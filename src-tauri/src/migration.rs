@@ -199,7 +199,15 @@ pub fn recover(data: &Path, cfg: &mut Config) -> Result<bool> {
                 }
             }
         }
-        engine::git::repair_worktrees(&path, &repo.worktrees)?;
+        // Cada escritura exige el mismo montaje: si el pendrive desaparece, no se escribe en otro lado.
+        let still_here = || {
+            engine::migration::check_mount(&volume_fd, volume)?;
+            if fs::File::open(&path).at(&path)?.metadata().at(&path)?.dev() != volume_fd.metadata().at(volume)?.dev() {
+                return Err(invalid("El repo ya no está en el volumen de la migración."));
+            }
+            Ok(())
+        };
+        engine::git::repair_worktrees_with(&path, &repo.worktrees, &still_here)?;
     }
     let mut next = cfg.clone();
     next.drives[drive].root = intent.new;
