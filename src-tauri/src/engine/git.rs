@@ -4,6 +4,28 @@ use super::paths::{check_rel, guard};
 use super::snapshot::{Kind, Snapshot};
 use std::{collections::HashSet, fs, path::{Path, PathBuf}, process::Command};
 
+/// Solo el checkout exacto: no seguir la búsqueda de Git hacia un repo padre.
+pub fn branch(repo: &Path, shell_path: &str) -> Result<Option<String>> {
+    match fs::symlink_metadata(repo.join(".git")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).at(&repo.join(".git")),
+        Ok(_) => {}
+    }
+    let run = |args: &[&str]| Command::new("git").arg("-C").arg(repo).args(args)
+        .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_INDEX_FILE")
+        .env("PATH", shell_path)
+        .env("GIT_TERMINAL_PROMPT", "0").output().at(repo);
+    let symbolic = run(&["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    if symbolic.status.success() {
+        return Ok(Some(String::from_utf8_lossy(&symbolic.stdout).trim().to_string()));
+    }
+    let detached = run(&["rev-parse", "--short", "HEAD"])?;
+    if !detached.status.success() {
+        return Err(git_failed(&detached));
+    }
+    Ok(Some(String::from_utf8_lossy(&detached.stdout).trim().to_string()))
+}
+
 /// Devuelve los `rel_dirs` que tienen algo versionado (un solo `git ls-files`).
 pub fn tracked_under(git_root: &Path, rel_dirs: &[String]) -> Result<HashSet<String>> {
     if rel_dirs.is_empty() {
@@ -128,6 +150,43 @@ pub fn outside_worktrees(repo: &Path) -> Result<Vec<PathBuf>> {
 mod tests {
     use super::*;
     use crate::engine::testutil::{git, git_out, repo_with_worktree, write};
+
+    #[test]
+    fn branch_identifies_exact_checkout_and_handles_detached_and_errors() {
+        let branch = |path: &Path| super::branch(path, &std::env::var("PATH").unwrap());
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "inicial"]);
+        assert_eq!(branch(&root).unwrap().as_deref(), Some("inicial"));
+        git(&root, &["checkout", "-q", "-b", "feature/anidada"]);
+        assert_eq!(branch(&root).unwrap().as_deref(), Some("feature/anidada"));
+        let child = root.join("child");
+        fs::create_dir(&child).unwrap();
+        assert_eq!(branch(&child).unwrap(), None);
+        assert_eq!(branch(&root.join("ausente")).unwrap(), None);
+        write(&root, "a", "a");
+        git(&root, &["add", "a"]);
+        git(&root, &["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-qm", "inicial"]);
+        git(&root, &["checkout", "-q", "--detach"]);
+        assert_eq!(branch(&root).unwrap(), Some(git_out(&root, &["rev-parse", "--short", "HEAD"])));
+        fs::write(root.join(".git/HEAD"), "inválido\n").unwrap();
+        assert!(branch(&root).is_err());
+    }
+
+    #[test]
+    fn branch_reads_each_copy_and_linked_worktree_independently() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a");
+        let b = t.path().join("b");
+        repo_with_worktree(&a);
+        fs::create_dir_all(&b).unwrap();
+        git(&b, &["init", "-q", "-b", "otra"]);
+        let path = std::env::var("PATH").unwrap();
+        assert_eq!(branch(&b, &path).unwrap().as_deref(), Some("otra"));
+        assert_eq!(branch(&a.join(".worktrees/wt"), &path).unwrap().as_deref(), Some("wt"));
+        assert!(branch(&b, "/no-existe").is_err());
+    }
 
     #[test]
     fn linked_worktrees_ignores_submodules() {

@@ -9,7 +9,7 @@ use crate::engine::{
 use crate::events::{Event, JobInfo, JobKind, RepoKey, Sink};
 use crate::library::{scan_repos, suggest_steps as suggest};
 use crate::setup::{SetupQueue, SetupStatus, expand_steps, resolve_shell_path};
-use crate::state::{Location, RepoState, delete_repo_data, reconcile, repo_key, save_snapshot};
+use crate::state::{BranchView, Location, RepoState, delete_repo_data, reconcile, repo_key, save_snapshot};
 use crate::worker::{Shared, Worker};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -66,6 +66,8 @@ pub struct RepoView {
     pub steps_in_worktrees: bool,
     pub setup: SetupStatus,
     pub pending_clean: bool,
+    pub branch_mac: Option<BranchView>,
+    pub branch_drive: Option<BranchView>,
 }
 
 #[derive(Serialize)]
@@ -91,7 +93,7 @@ pub struct View {
     pub notices: Vec<String>,
 }
 
-fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec<String>) -> Result<View, String> {
+fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec<String>, branches: &BTreeMap<String, (Option<BranchView>, Option<BranchView>)>) -> Result<View, String> {
     let c = &sh.config;
     let d = c.drives.first().ok_or("No hay ningún disco configurado.")?;
     let status = drive_status(&d.root);
@@ -118,6 +120,8 @@ fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec
                         steps_in_worktrees: r.steps_in_worktrees,
                         setup: setup.status(&RepoKey { project: p.id.clone(), repo: r.path.clone() }),
                         pending_clean: st.is_some_and(|x| !x.pending_clean.is_empty()),
+                        branch_mac: branches.get(&key).and_then(|b| b.0.clone()),
+                        branch_drive: branches.get(&key).and_then(|b| b.1.clone()),
                     }
                 })
                 .collect(),
@@ -172,6 +176,14 @@ fn busy_err() -> String {
 /// Devuelve los avisos.
 fn commit(sh: &mut Shared, cfg: Config) -> Result<Vec<String>, String> {
     cfg.save(&sh.data_dir).map_err(s)?;
+    sh.state.branches.retain(|key, _| {
+        let Some((project, repo)) = key.split_once('/') else { return false };
+        let exists = cfg.projects.iter().any(|p| p.id == project && p.repos.iter().any(|r| r.path == repo));
+        match (sh.config.repo_paths(project, repo), cfg.repo_paths(project, repo)) {
+            (Ok(old), Ok(new)) => exists && old.mac == new.mac && old.drive == new.drive,
+            _ => false,
+        }
+    });
     sh.config = cfg;
     let Shared { data_dir, config, state } = sh;
     let warns = reconcile(config, state, data_dir, false);
@@ -555,8 +567,41 @@ fn notify_repos(c: &Core, warns: Vec<String>) {
 #[tauri::command]
 pub async fn get_view(core: Cx<'_>) -> Result<View, String> {
     blocking(core, |c| {
-        let notices = std::mem::take(&mut *c.notices.lock().unwrap_or_else(|e| e.into_inner()));
-        build_view(&lock(&c.shared), &c.setup, c.worker.queue(), notices)
+        let config = lock(&c.shared).config.clone();
+        let shell_path = resolve_shell_path();
+        let mut results = Vec::new();
+        for p in &config.projects {
+            for r in &p.repos {
+                if let Ok(paths) = config.repo_paths(&p.id, &r.path) {
+                    let mac = crate::engine::git::branch(&paths.mac, &shell_path).map_err(|_| ());
+                    let drive = if paths.drive_root.is_dir() {
+                        crate::engine::git::branch(&paths.drive, &shell_path).map_err(|_| ())
+                    } else {
+                        Err(())
+                    };
+                    results.push((p.id.clone(), r.path.clone(), paths, mac, drive));
+                }
+            }
+        }
+        let mut notices = std::mem::take(&mut *c.notices.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut sh = lock(&c.shared);
+        let before = sh.state.branches.clone();
+        let mut branches = BTreeMap::new();
+        for (project, repo, paths, mac, drive) in results {
+            if !sh.config.projects.iter().any(|p| p.id == project && p.repos.iter().any(|r| r.path == repo)) { continue; }
+            let Ok(current) = sh.config.repo_paths(&project, &repo) else { continue };
+            if current.mac != paths.mac || current.drive != paths.drive { continue; }
+            let key = repo_key(&project, &repo);
+            let m = sh.state.branch_view(&key, true, mac);
+            let d = sh.state.branch_view(&key, false, drive);
+            branches.insert(key, (m, d));
+        }
+        if sh.state.branches != before {
+            if let Err(e) = sh.state.save(&sh.data_dir) {
+                notices.push(format!("No pude guardar las últimas ramas: {e}"));
+            }
+        }
+        build_view(&sh, &c.setup, c.worker.queue(), notices, &branches)
     })
     .await
 }
@@ -1050,6 +1095,17 @@ mod tests {
         let mut state = State::default();
         if let Some(l) = loc { state.repos.insert(repo_key("p", "r"), RepoState { location: l, pending_clean: vec![] }); }
         Fx { _t: t, mac, drive, m: Mutex::new(Shared { data_dir: data, config, state }) }
+    }
+
+    #[test]
+    fn changing_repo_directory_forgets_old_branches() {
+        let f = fx(None);
+        let mut sh = f.m.lock().unwrap();
+        sh.state.branch_view("p/r", true, Ok(Some("vieja".into())));
+        let mut cfg = sh.config.clone();
+        cfg.projects[0].dir = "otra".into();
+        commit(&mut sh, cfg).unwrap();
+        assert!(sh.state.branch_view("p/r", true, Err(())).is_none());
     }
 
     #[test] fn unique_id_appends_suffix() {

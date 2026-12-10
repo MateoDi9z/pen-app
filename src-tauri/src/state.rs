@@ -24,6 +24,20 @@ pub struct RepoState {
 #[serde(default)]
 pub struct State {
     pub repos: BTreeMap<String, RepoState>,
+    pub branches: BTreeMap<String, Branches>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Branches {
+    pub mac: Option<String>,
+    pub drive: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BranchView {
+    pub name: String,
+    pub last_known: bool,
 }
 
 pub fn repo_key(project_id: &str, repo_path: &str) -> String {
@@ -31,6 +45,17 @@ pub fn repo_key(project_id: &str, repo_path: &str) -> String {
 }
 
 impl State {
+    pub fn branch_view(&mut self, key: &str, mac: bool, current: std::result::Result<Option<String>, ()>) -> Option<BranchView> {
+        let last_known = !matches!(current, Ok(Some(_)));
+        if let Ok(Some(name)) = current {
+            let branches = self.branches.entry(key.to_string()).or_default();
+            *if mac { &mut branches.mac } else { &mut branches.drive } = Some(name);
+        }
+        let branches = self.branches.get(key)?;
+        let name = if mac { &branches.mac } else { &branches.drive };
+        name.clone().map(|name| BranchView { name, last_known })
+    }
+
     pub fn load(data_dir: &Path) -> Result<State> {
         Ok(fsutil::read_json(&data_dir.join("state.json"))?.unwrap_or_default())
     }
@@ -164,6 +189,23 @@ mod tests {
     use crate::config::{Config, Drive, Project, Repo};
     use crate::engine::{Kind, Snapshot};
     use std::{fs, path::Path};
+
+    #[test]
+    fn branches_survive_unavailable_and_errors_and_old_state_loads() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("state.json"), r#"{"repos":{}}"#).unwrap();
+        let mut state = State::load(t.path()).unwrap();
+        let first = state.branch_view("p/r", true, Ok(Some("feature/a".into())));
+        assert!(!first.unwrap().last_known);
+        let old = state.branch_view("p/r", true, Err(()));
+        assert_eq!(old.unwrap().name, "feature/a");
+        state.save(t.path()).unwrap();
+        let mut loaded = State::load(t.path()).unwrap();
+        let old = loaded.branch_view("p/r", true, Ok(None)).unwrap();
+        assert_eq!(old.name, "feature/a");
+        assert!(old.last_known);
+        assert!(loaded.branch_view("p/r", false, Err(())).is_none());
+    }
 
     #[test] fn decide_table() {
         use Location::*;
