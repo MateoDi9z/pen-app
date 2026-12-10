@@ -240,6 +240,10 @@ struct Inner {
 }
 
 impl Inner {
+    fn shell_path(&self) -> &str {
+        self.path_env.as_deref().unwrap_or_else(|| self.resolved_path.get_or_init(resolve_shell_path))
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -299,10 +303,7 @@ impl Inner {
                 let status = SetupStatus::Running { step: i + 1, total, cmd: cmd.clone() };
                 self.set_status(&mut st, repo, status);
             }
-            let path_env = match &self.path_env {
-                Some(p) => p.as_str(),
-                None => self.resolved_path.get_or_init(resolve_shell_path),
-            };
+            let path_env = self.shell_path();
             let mut buf: Vec<String> = Vec::new();
             let mut last = Instant::now();
             let flush = |buf: &mut Vec<String>| {
@@ -335,12 +336,16 @@ impl Inner {
 pub struct SetupQueue(Arc<Inner>);
 
 impl SetupQueue {
-    /// `path_env = None`: se resuelve con el shell del usuario al primer job (en el hilo de preparación).
+    /// `path_env = None`: se resuelve con el shell del usuario cuando se necesita por primera vez.
     pub fn start(path_env: Option<String>, logs_dir: PathBuf, sink: Arc<dyn Sink>) -> SetupQueue {
         let inner = Arc::new(Inner { state: Mutex::default(), cv: Condvar::new(), path_env, resolved_path: OnceLock::new(), logs_dir, sink });
         let worker = inner.clone();
         std::thread::spawn(move || worker.worker());
         SetupQueue(inner)
+    }
+
+    pub fn shell_path(&self) -> &str {
+        self.0.shell_path()
     }
 
     pub fn enqueue(&self, repo: RepoKey, runs: Runs) {

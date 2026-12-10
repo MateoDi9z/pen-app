@@ -5,19 +5,29 @@ use super::snapshot::{Kind, Snapshot};
 use std::{collections::HashSet, fs, path::{Path, PathBuf}, process::Command};
 
 /// Solo el checkout exacto: no seguir la búsqueda de Git hacia un repo padre.
-pub fn branch(repo: &Path, shell_path: &str) -> Result<Option<String>> {
+pub fn branch<'a>(repo: &Path, shell_path: impl FnOnce() -> &'a str) -> Result<Option<String>> {
+    let metadata = fs::metadata(repo).at(repo)?;
+    if !metadata.is_dir() {
+        return Err(EngineError::Invalid(format!("No es una carpeta: {}", repo.display())));
+    }
     match fs::symlink_metadata(repo.join(".git")) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::metadata(repo).at(repo)?;
+            return Ok(None);
+        }
         Err(e) => return Err(e).at(&repo.join(".git")),
         Ok(_) => {}
     }
+    let shell_path = shell_path();
     let run = |args: &[&str]| Command::new("git").arg("-C").arg(repo).args(args)
         .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_INDEX_FILE")
         .env("PATH", shell_path)
         .env("GIT_TERMINAL_PROMPT", "0").output().at(repo);
-    let symbolic = run(&["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    let symbolic = run(&["symbolic-ref", "--quiet", "HEAD"])?;
     if symbolic.status.success() {
-        return Ok(Some(String::from_utf8_lossy(&symbolic.stdout).trim().to_string()));
+        let name = String::from_utf8_lossy(&symbolic.stdout);
+        return name.trim().strip_prefix("refs/heads/").map(|s| Some(s.to_string()))
+            .ok_or_else(|| EngineError::Git("HEAD no apunta a una rama.".into()));
     }
     let detached = run(&["rev-parse", "--short", "HEAD"])?;
     if !detached.status.success() {
@@ -153,7 +163,8 @@ mod tests {
 
     #[test]
     fn branch_identifies_exact_checkout_and_handles_detached_and_errors() {
-        let branch = |path: &Path| super::branch(path, &std::env::var("PATH").unwrap());
+        let shell_path = std::env::var("PATH").unwrap();
+        let branch = |path: &Path| super::branch(path, || &shell_path);
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("repo");
         fs::create_dir_all(&root).unwrap();
@@ -164,7 +175,7 @@ mod tests {
         let child = root.join("child");
         fs::create_dir(&child).unwrap();
         assert_eq!(branch(&child).unwrap(), None);
-        assert_eq!(branch(&root.join("ausente")).unwrap(), None);
+        assert!(branch(&root.join("ausente")).is_err());
         write(&root, "a", "a");
         git(&root, &["add", "a"]);
         git(&root, &["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-qm", "inicial"]);
@@ -183,9 +194,28 @@ mod tests {
         fs::create_dir_all(&b).unwrap();
         git(&b, &["init", "-q", "-b", "otra"]);
         let path = std::env::var("PATH").unwrap();
-        assert_eq!(branch(&b, &path).unwrap().as_deref(), Some("otra"));
-        assert_eq!(branch(&a.join(".worktrees/wt"), &path).unwrap().as_deref(), Some("wt"));
-        assert!(branch(&b, "/no-existe").is_err());
+        assert_eq!(branch(&b, || &path).unwrap().as_deref(), Some("otra"));
+        assert_eq!(branch(&a.join(".worktrees/wt"), || &path).unwrap().as_deref(), Some("wt"));
+        assert!(branch(&b, || "/no-existe").is_err());
+    }
+
+    #[test]
+    fn branch_name_is_not_disambiguated_against_a_tag() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path();
+        git(repo, &["init", "-q", "-b", "same"]);
+        write(repo, "a", "a");
+        git(repo, &["add", "a"]);
+        git(repo, &["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-qm", "inicial"]);
+        git(repo, &["tag", "same"]);
+        let path = std::env::var("PATH").unwrap();
+        assert_eq!(branch(repo, || &path).unwrap().as_deref(), Some("same"));
+    }
+
+    #[test]
+    fn branch_does_not_resolve_path_without_a_checkout() {
+        let t = tempfile::tempdir().unwrap();
+        assert_eq!(branch(t.path(), || panic!("PATH innecesario")).unwrap(), None);
     }
 
     #[test]

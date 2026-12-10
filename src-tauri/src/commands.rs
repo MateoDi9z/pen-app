@@ -568,14 +568,13 @@ fn notify_repos(c: &Core, warns: Vec<String>) {
 pub async fn get_view(core: Cx<'_>) -> Result<View, String> {
     blocking(core, |c| {
         let config = lock(&c.shared).config.clone();
-        let shell_path = resolve_shell_path();
         let mut results = Vec::new();
         for p in &config.projects {
             for r in &p.repos {
                 if let Ok(paths) = config.repo_paths(&p.id, &r.path) {
-                    let mac = crate::engine::git::branch(&paths.mac, &shell_path).map_err(|_| ());
+                    let mac = crate::engine::git::branch(&paths.mac, || c.setup.shell_path()).map_err(|_| ());
                     let drive = if paths.drive_root.is_dir() {
-                        crate::engine::git::branch(&paths.drive, &shell_path).map_err(|_| ())
+                        crate::engine::git::branch(&paths.drive, || c.setup.shell_path()).map_err(|_| ())
                     } else {
                         Err(())
                     };

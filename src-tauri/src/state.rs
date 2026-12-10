@@ -47,9 +47,11 @@ pub fn repo_key(project_id: &str, repo_path: &str) -> String {
 impl State {
     pub fn branch_view(&mut self, key: &str, mac: bool, current: std::result::Result<Option<String>, ()>) -> Option<BranchView> {
         let last_known = !matches!(current, Ok(Some(_)));
-        if let Ok(Some(name)) = current {
-            let branches = self.branches.entry(key.to_string()).or_default();
-            *if mac { &mut branches.mac } else { &mut branches.drive } = Some(name);
+        if let Ok(name) = current {
+            if name.is_some() || self.branches.contains_key(key) {
+                let branches = self.branches.entry(key.to_string()).or_default();
+                *if mac { &mut branches.mac } else { &mut branches.drive } = name;
+            }
         }
         let branches = self.branches.get(key)?;
         let name = if mac { &branches.mac } else { &branches.drive };
@@ -201,10 +203,29 @@ mod tests {
         assert_eq!(old.unwrap().name, "feature/a");
         state.save(t.path()).unwrap();
         let mut loaded = State::load(t.path()).unwrap();
-        let old = loaded.branch_view("p/r", true, Ok(None)).unwrap();
+        let old = loaded.branch_view("p/r", true, Err(())).unwrap();
         assert_eq!(old.name, "feature/a");
         assert!(old.last_known);
         assert!(loaded.branch_view("p/r", false, Err(())).is_none());
+    }
+
+    #[test]
+    fn replaced_checkout_clears_branch_but_missing_checkout_keeps_it() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        crate::engine::testutil::git(&repo, &["init", "-q", "-b", "original"]);
+        let path = std::env::var("PATH").unwrap();
+        let mut state = State::default();
+        let read = || crate::engine::git::branch(&repo, || &path).map_err(|_| ());
+        assert_eq!(state.branch_view("p/r", true, read()).unwrap().name, "original");
+        fs::rename(&repo, t.path().join("apartado")).unwrap();
+        assert!(state.branch_view("p/r", true, read()).unwrap().last_known);
+        fs::create_dir(&repo).unwrap();
+        assert!(state.branch_view("p/r", true, read()).is_none());
+        state.save(t.path()).unwrap();
+        let mut state = State::load(t.path()).unwrap();
+        assert!(state.branch_view("p/r", true, Err(())).is_none());
     }
 
     #[test] fn decide_table() {
