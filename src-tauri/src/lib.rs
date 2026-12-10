@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod cli;
 pub mod config;
 pub mod drive;
 pub mod engine;

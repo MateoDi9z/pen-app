@@ -1,0 +1,123 @@
+//! Consultas sin iniciar Tauri ni modificar el estado de la aplicación.
+use crate::config::Config;
+use crate::engine::fsutil::{free_bytes, human_bytes, unique_name};
+use crate::state::{Location, State, repo_key};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+const BEGIN: &str = "<!-- PENAPP:BEGIN -->";
+const END: &str = "<!-- PENAPP:END -->";
+const BLOCK: &str = "<!-- PENAPP:BEGIN -->\n## PENAPP\n\nConsultá `pen --help` y `pen list` para encontrar proyectos. Nunca trabajes directamente en el pendrive: trabajá en la copia de la Mac. Pedí permiso al usuario antes de devolver un proyecto. Ante errores o conflictos, no borres ni sobrescribas copias; consultá al usuario.\n<!-- PENAPP:END -->";
+const HELP: &str = "PENAPP\n\n  pen init          Agrega instrucciones al checkout actual\n  pen list [filtro] Lista los repos configurados\n  pen status        Muestra discos y espacio libre\n  pen --help        Muestra esta ayuda";
+
+fn data_dir() -> Result<PathBuf, String> {
+    std::env::var_os("HOME").map(PathBuf::from).map(|h| h.join("Library/Application Support/com.penapp.desktop"))
+        .ok_or_else(|| "No se encontró HOME.".into())
+}
+
+fn load_config(data: &Path) -> Result<Config, String> {
+    if !data.join("config.json").is_file() {
+        return Err("PENAPP todavía no está configurado; abrí la app para configurarlo.".into());
+    }
+    Config::load(data).map_err(|e| format!("No pude leer la configuración: {e}"))
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    match args {
+        [] => { println!("{HELP}"); Ok(()) }
+        [arg] if arg == "--help" || arg == "-h" || arg == "help" => { println!("{HELP}"); Ok(()) }
+        [arg] if arg == "init" => init(&std::env::current_dir().map_err(|e| e.to_string())?, &data_dir()?),
+        [arg] if arg == "list" => list(&data_dir()?, None),
+        [arg, filter] if arg == "list" => list(&data_dir()?, Some(filter)),
+        [arg] if arg == "status" => status(&data_dir()?),
+        _ => Err("Comando inválido. Consultá `pen --help`.".into()),
+    }
+}
+
+fn init(cwd: &Path, data: &Path) -> Result<(), String> {
+    let out = std::process::Command::new("git").args(["rev-parse", "--show-toplevel"])
+        .current_dir(cwd).output().map_err(|e| format!("No pude ejecutar git: {e}"))?;
+    if !out.status.success() { return Err("No estás en un checkout Git local.".into()); }
+    let root = PathBuf::from(std::str::from_utf8(&out.stdout).map_err(|e| e.to_string())?.trim_end_matches('\n'))
+        .canonicalize().map_err(|e| format!("No pude resolver el checkout: {e}"))?;
+    let cwd = cwd.canonicalize().map_err(|e| format!("No pude resolver la carpeta actual: {e}"))?;
+    if !cwd.starts_with(&root) { return Err("El checkout Git no contiene la carpeta actual.".into()); }
+    if root.starts_with("/Volumes") { return Err("No trabajes dentro del pendrive; usá la copia de la Mac.".into()); }
+    if data.join("config.json").exists() {
+        let config = load_config(data)?;
+        for drive in config.drives {
+            if let Ok(drive) = drive.root.canonicalize()
+                && root.starts_with(drive) {
+                    return Err("El checkout está dentro del pendrive; usá la copia de la Mac.".into());
+                }
+        }
+    }
+    let path = root.join("AGENTS.md");
+    let old = match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return Err("AGENTS.md no es un archivo regular; no lo modificaré.".into()),
+        Ok(_) => std::fs::read_to_string(&path).map_err(|e| format!("No pude leer AGENTS.md: {e}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("No pude consultar AGENTS.md: {e}")),
+    };
+    let updated = match (old.match_indices(BEGIN).collect::<Vec<_>>().as_slice(), old.match_indices(END).collect::<Vec<_>>().as_slice()) {
+        ([], []) => format!("{}{}{}\n", old, if old.is_empty() || old.ends_with('\n') { "" } else { "\n" }, BLOCK),
+        ([(a, _)], [(b, _)]) if a < b => format!("{}{}{}", &old[..*a], BLOCK, &old[*b + END.len()..]),
+        _ => return Err("Las marcas PENAPP de AGENTS.md son inválidas; no lo modifiqué.".into()),
+    };
+    if updated != old {
+        let tmp = root.join(format!(".AGENTS.md.penapp-{}", unique_name()));
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)
+            .map_err(|e| format!("No pude crear el temporal: {e}"))?;
+        let result = (|| -> std::io::Result<()> {
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if !meta.is_file() { return Err(std::io::Error::other("AGENTS.md dejó de ser un archivo regular")); }
+                file.set_permissions(meta.permissions())?;
+            }
+            file.write_all(updated.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&tmp, &path)
+        })();
+        if result.is_err() { let _ = std::fs::remove_file(&tmp); }
+        result.map_err(|e| format!("No pude guardar AGENTS.md: {e}"))?;
+    }
+    println!("Instrucciones PENAPP en {}", path.display());
+    Ok(())
+}
+
+fn list(data: &Path, filter: Option<&String>) -> Result<(), String> {
+    let config = load_config(data)?;
+    let state = State::load(data).map_err(|e| format!("No pude leer el estado: {e}"))?;
+    let filter = filter.map(|s| s.to_lowercase());
+    for project in &config.projects {
+        for repo in &project.repos {
+            let id = repo_key(&project.id, &repo.path);
+            if filter.as_ref().is_some_and(|f| !format!("{id} {} {}", project.name, repo.name.as_deref().unwrap_or("")).to_lowercase().contains(f)) { continue; }
+            let loc = state.repos.get(&id).map(|s| s.location).unwrap_or(Location::Missing);
+            let label = match loc { Location::Drive => "pendrive", Location::Mac => "Mac", Location::Both => "ambos", Location::Missing => "desconocida" };
+            let paths = config.repo_paths(&project.id, &repo.path).map_err(|e| e.to_string())?;
+            print!("{id}\t{label}");
+            if paths.mac.is_dir() { print!("\t{}", paths.mac.display()); }
+            println!();
+        }
+    }
+    Ok(())
+}
+
+fn status(data: &Path) -> Result<(), String> {
+    let config = load_config(data)?;
+    let free = free_bytes(&config.mac_root).or_else(|_| free_bytes(Path::new("/"))).map_err(|e| e.to_string())?;
+    println!("Mac: {} libres; raíz {}", human_bytes(free), config.mac_root.display());
+    for drive in &config.drives {
+        match free_bytes(&drive.root) {
+            Ok(n) => println!("{}: {} libres; raíz {}", drive.name, human_bytes(n), drive.root.display()),
+            Err(_) => println!("{}: desconectado o carpeta ausente; raíz {}", drive.name, drive.root.display()),
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/Volumes") {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(n) = free_bytes(&path) { println!("Disco {}: {} libres", path.display(), human_bytes(n)); }
+        }
+    }
+    Ok(())
+}

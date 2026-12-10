@@ -509,3 +509,12 @@ Del motor, con carpetas temporales (Mac y pendrive simulados), como mínimo:
 - Archivado comprimido de proyectos fríos en el pendrive (estado `Archivado`).
 - Varios pendrives (columna derecha por disco o pestañas).
 - "Guardar en el pendrive sin devolver".
+
+## CLI (incremento de consultas)
+
+El ejecutable de la app despacha `--pen` o el nombre `pen` antes de iniciar
+Tauri. `list` y `status` leen configuración y estado sin reconciliar ni escribir;
+el estado mostrado puede quedar desactualizado frente a cambios externos.
+`init` agrega un bloque delimitado a `AGENTS.md` en el checkout local mediante
+un temporal exclusivo y rename. El CLI todavía no traslada repositorios: esas
+operaciones siguen siendo responsabilidad de la interfaz.
