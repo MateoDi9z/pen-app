@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::engine::{
-    EngineError, Result, Snapshot, fsutil, paths::{check_rel, join_rel}, purge_dir_contents,
+    Cancel, EngineError, Result, Snapshot, fsutil, paths::{check_rel, join_rel}, purge_dir_contents, remove_tree,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io, path::{Path, PathBuf}};
@@ -149,6 +149,17 @@ pub fn reconcile(cfg: &Config, st: &mut State, data_dir: &Path, purge_staging: b
             }
         }
     }
+    // Logs de proyectos que ya no están en la config; con residuos de recuperación se conservan.
+    if purge_staging && !has_residue {
+        let logs = data_dir.join("logs");
+        for e in std::fs::read_dir(&logs).into_iter().flatten().flatten() {
+            if !cfg.projects.iter().any(|p| *p.id == *e.file_name()) {
+                if let Err(e) = remove_tree(&e.path(), &logs, &Cancel::default()) {
+                    warns.push(e.to_string());
+                }
+            }
+        }
+    }
     if purge_staging && !cfg.drives.is_empty() && cfg.drives.iter().all(|d| d.root.is_dir()) {
         let staging = cfg.mac_root.join(".penapp");
         for sub in ["incoming", "trash/verified"] {
@@ -269,9 +280,19 @@ mod tests {
         assert!(w.is_empty(), "{w:?}");
         assert!(!st.repos.contains_key(&repo_key("gone", "x/y")));
         assert!(load_snapshot(&f.data, "gone", "x/y").unwrap().is_empty());
-        // Los logs sin referencia se conservan; la limpieza del repo quitado borra su propio log.
-        assert!(!f.data.join("logs/gone/x/y/setup.log").exists() && f.data.join("logs/viejo").exists());
+        // los logs de proyectos que ya no existen se van; el del repo prestado queda
+        assert!(!f.data.join("logs/gone").exists() && !f.data.join("logs/viejo").exists());
         assert!(f.data.join("logs/p/r/setup.log").exists());
+    }
+    #[test] fn reconcile_keeps_orphan_logs_when_rescue_has_residue() {
+        let f = fx();
+        for log in ["logs/viejo/z/setup.log", "logs/p/r/setup.log"] {
+            fs::create_dir_all(f.data.join(log).parent().unwrap()).unwrap();
+            fs::write(f.data.join(log), "x").unwrap();
+        }
+        fs::create_dir_all(f.mac.join(".penapp/rescate/copia")).unwrap();
+        reconcile(&f.cfg, &mut State::default(), &f.data, true);
+        assert!(f.data.join("logs/viejo/z/setup.log").exists() && f.data.join("logs/p/r/setup.log").exists());
     }
     #[test] fn reconcile_without_purge_keeps_staging() {
         let f = fx();
