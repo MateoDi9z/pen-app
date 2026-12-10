@@ -17,6 +17,49 @@ fn owner_excludes_another_and_releases_lock() {
 }
 
 #[test]
+fn aliases_share_the_same_owner_and_socket() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("datos");
+    let alias = temp.path().join("alias");
+    std::fs::create_dir(&data).unwrap();
+    symlink(&data, &alias).unwrap();
+    let owner = Owner::try_acquire(&data).unwrap().unwrap();
+    let _server = owner.serve(|_| "ok".into()).unwrap();
+    assert!(Owner::try_acquire(&alias).unwrap().is_none());
+    assert_eq!(request(&alias, "ping").unwrap(), "ok");
+}
+
+#[test]
+fn headless_restart_preserves_unverified_trash() {
+    use penapp_lib::config::{Config, Drive, Project, Repo};
+    use penapp_lib::state::{State, RepoState, Location};
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let mac = temp.path().join("mac");
+    let drive = temp.path().join("drive");
+    let trash = mac.join(".penapp/trash/interrumpido");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&trash).unwrap();
+    std::fs::create_dir_all(&drive).unwrap();
+    std::fs::create_dir_all(drive.join("P/r")).unwrap();
+    std::fs::write(trash.join("archivo"), "único").unwrap();
+    Config { mac_root: mac, drives: vec![Drive { id: "d".into(), name: "USB".into(), root: drive }],
+        projects: vec![Project { id: "p".into(), name: "P".into(), logo: None, drive_id: "d".into(), dir: "P".into(),
+            repos: vec![Repo { path: "r".into(), name: None, steps: vec![], steps_in_worktrees: false }] }], ..Config::default() }.save(&data).unwrap();
+    let mut state = State::default();
+    state.repos.insert("p/r".into(), RepoState { location: Location::Mac, pending_clean: vec![] });
+    state.save(&data).unwrap();
+    let owner = Owner::try_acquire(&data).unwrap().unwrap();
+    let runtime = Runtime::headless(&owner, &data, Arc::new(Quiet)).unwrap();
+    assert_eq!(std::fs::read_to_string(trash.join("archivo")).unwrap(), "único");
+    assert_eq!(State::load(&data).unwrap().repos["p/r"].location, Location::Mac);
+    let reply: penapp_lib::runtime::Reply = serde_json::from_str(&penapp_lib::runtime::handle(&runtime.core, "bring\np/r".into())).unwrap();
+    assert!(!reply.ok && reply.message.contains("recuperación"));
+    assert_eq!(std::fs::read_to_string(trash.join("archivo")).unwrap(), "único");
+}
+
+#[test]
 fn client_reaches_existing_owner() {
     let temp = tempfile::tempdir().unwrap();
     let owner = Owner::try_acquire(temp.path()).unwrap().unwrap();
@@ -103,4 +146,40 @@ fn cli_return_does_not_cancel_running_setup() {
     assert!(matches!(result.0, JobResult::Error { message } if message.contains("preparación")));
     assert!(matches!(runtime.core.setup.status(&key), SetupStatus::Queued | SetupStatus::Running { .. }));
     assert!(mac.join("P/r/file").exists());
+}
+
+#[test]
+fn admission_observes_config_after_concurrent_edit() {
+    use penapp_lib::config::{Config, Drive, Project, Repo};
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("data");
+    let drive = t.path().join("drive");
+    let mac = t.path().join("mac");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&mac).unwrap();
+    for name in ["Old", "New"] {
+        std::fs::create_dir_all(drive.join(name).join("r")).unwrap();
+        std::fs::write(drive.join(name).join("r/file"), name).unwrap();
+    }
+    Config { mac_root: mac.clone(), drives: vec![Drive { id: "d".into(), name: "USB".into(), root: drive }],
+        projects: vec![Project { id: "p".into(), name: "P".into(), logo: None, drive_id: "d".into(), dir: "Old".into(),
+            repos: vec![Repo { path: "r".into(), name: None, steps: vec![], steps_in_worktrees: false }] }], ..Config::default() }
+        .save(&data).unwrap();
+    let owner = Owner::try_acquire(&data).unwrap().unwrap();
+    let runtime = Runtime::headless(&owner, &data, Arc::new(Quiet)).unwrap();
+    let core = runtime.core.clone();
+    let gate = core.admission.lock().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let c = core.clone();
+    let thread = std::thread::spawn(move || {
+        tx.send(()).unwrap();
+        penapp_lib::runtime::handle(&c, "bring\np/r".into())
+    });
+    rx.recv().unwrap();
+    core.shared.lock().unwrap().config.projects[0].dir = "New".into();
+    drop(gate);
+    let reply = thread.join().unwrap();
+    assert!(reply.contains("New/r"), "{reply}");
+    assert!(!mac.join("Old/r").exists());
+    assert_eq!(std::fs::read_to_string(mac.join("New/r/file")).unwrap(), "New");
 }

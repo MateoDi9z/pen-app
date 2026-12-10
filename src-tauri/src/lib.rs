@@ -52,7 +52,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
-            if app.path().app_data_dir()? != data_dir {
+            if app.path().app_data_dir()?.canonicalize()? != data_dir.canonicalize()? {
                 return Err("La carpeta de datos no coincide con la protegida por el lock.".into());
             }
             std::fs::create_dir_all(&data_dir)?;
@@ -62,7 +62,7 @@ pub fn run() {
                 let _ = w.set_theme(commands::native_theme(config.theme)); // cosmético: si falla, queda el del sistema
             }
             let mut state: State = load_or_quarantine(&data_dir, "state.json", "el estado", State::load, &mut notices);
-            notices.extend(reconcile(&config, &mut state, &data_dir, true));
+            notices.extend(reconcile(&config, &mut state, &data_dir, false));
             if let Err(e) = state.save(&data_dir) {
                 notices.push(e.to_string());
             }

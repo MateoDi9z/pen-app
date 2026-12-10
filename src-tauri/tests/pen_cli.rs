@@ -260,12 +260,13 @@ fn failed_setup_reports_existing_copy() {
     let config = serde_json::json!({
         "mac_root": mac, "drives": [{"id":"d","name":"USB","root":drive}],
         "projects": [{"id":"p","name":"P","drive_id":"d","dir":"P",
-            "repos":[{"path":"r","steps":[{"dir":".","cmd":"exit 7"}]}]}]
+            "repos":[{"path":"r","steps":[{"dir":".","cmd":"TOKEN=secreto-de-prueba; exit 7"}]}]}]
     });
     std::fs::write(data.join("config.json"), config.to_string()).unwrap();
     let out = pen(t.path(), t.path(), &["bring", "p/r"]);
     assert!(!out.status.success());
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(error.contains("Repo copiado") && error.contains("preparación"), "{error}");
+    assert!(!error.contains("secreto-de-prueba"), "{error}");
     assert_eq!(std::fs::read_to_string(mac.join("P/r/file")).unwrap(), "contenido");
 }

@@ -280,6 +280,9 @@ impl Inner {
             Ok(c) => c,
             Err(m) => return err(m),
         };
+        if cx.stored.as_ref().is_some_and(|s| s.location == Location::Mac) && !cx.p.mac.exists() {
+            return err(format!("Falta la copia de la Mac. Revisá las carpetas de recuperación en {} antes de continuar.", cx.p.mac_root.join(".penapp").display()));
+        }
         if !cx.p.drive_root.is_dir() {
             return match job.kind {
                 JobKind::Clean => JobResult::Cancelled,
@@ -382,7 +385,7 @@ impl Inner {
                     self.notice(w);
                 }
                 // En el mismo hilo de la cola: ningún otro devolver usa la papelera mientras se vacía.
-                let trash = cx.p.mac_root.join(".penapp").join("trash");
+                let trash = cx.p.mac_root.join(".penapp").join("trash/verified");
                 progress(&Progress { phase: Phase::Deleting, files_done: 0, files_total: 0, bytes_done: 0, bytes_total: 0 });
                 match engine::purge_dir_contents(&trash, &cx.p.mac_root) {
                     Ok(()) => self.notice(format!("✓ {}: volvió al pendrive y se borró de la Mac.", cx.label)),
@@ -516,6 +519,9 @@ mod tests {
     #[test]
     fn return_job_moves_repo_back_and_clears_state() {
         let t = setup(&["core"]);
+        let legacy = t.mac.parent().unwrap().join(".penapp/trash/antiguo");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("único"), "no borrar").unwrap();
         t.worker.enqueue(JobKind::Bring, key("core")).unwrap();
         wait_finished(&t.sink, 2);
         write(&t.mac, "core/a.txt", "editado");
@@ -528,7 +534,8 @@ mod tests {
         assert!(!t.data.join("snapshots/p/core/snapshot.json").exists());
         // la papelera se vacía antes de terminar el job, y se avisa
         let trash = t.mac.parent().unwrap().join(".penapp/trash");
-        assert_eq!(std::fs::read_dir(&trash).unwrap().count(), 0);
+        assert_eq!(std::fs::read_to_string(legacy.join("único")).unwrap(), "no borrar");
+        assert_eq!(std::fs::read_dir(trash.join("verified")).unwrap().count(), 0);
         let ev = t.sink.events();
         assert!(ev.iter().any(|e| matches!(e, Event::Progress { progress, .. } if progress.phase == engine::Phase::Deleting)));
         assert!(ev.iter().any(|e| matches!(e, Event::Notice { message } if message == "✓ P/core: volvió al pendrive y se borró de la Mac.")), "{ev:?}");

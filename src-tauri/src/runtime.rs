@@ -16,7 +16,7 @@ const MAX_MESSAGE: usize = 64 * 1024;
 
 fn directory(data: &Path) -> io::Result<PathBuf> {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
-    data.hash(&mut hash);
+    data.canonicalize()?.hash(&mut hash);
     // SAFETY: geteuid no recibe punteros y no modifica memoria.
     let uid = unsafe { libc::geteuid() };
     let dir = PathBuf::from(format!("/tmp/penapp-{uid}-{:016x}", hash.finish()));
@@ -50,9 +50,12 @@ impl Owner {
     }
 
     fn acquire_inner(data: &Path, wait: bool) -> io::Result<Option<Self>> {
-        let dir = directory(data)?;
+        fs::create_dir_all(data)?;
+        let data = data.canonicalize()?;
+        let dir = directory(&data)?;
         let file = OpenOptions::new().read(true).write(true).create(true).truncate(false)
-            .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(dir.join("lock"))?;
+            .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(data.join("runtime.lock"))?;
+        if !file.metadata()?.is_file() { return Err(io::Error::other("El lock no es un archivo regular.")); }
         let mode = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
         // SAFETY: el descriptor pertenece a file y permanece abierto en Owner.
         if unsafe { libc::flock(file.as_raw_fd(), mode) } != 0 {
@@ -60,7 +63,7 @@ impl Owner {
             if !wait && e.kind() == io::ErrorKind::WouldBlock { return Ok(None); }
             return Err(e);
         }
-        Ok(Some(Self { _lock: file, socket: dir.join("socket"), data: data.to_path_buf() }))
+        Ok(Some(Self { _lock: file, socket: dir.join("socket"), data }))
     }
 
     pub fn serve(&self, handler: impl Fn(String) -> String + Send + Sync + 'static) -> io::Result<Server> {
@@ -107,19 +110,19 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn from_loaded(owner: &Owner, data: PathBuf, config: Config, state: State, sink: Arc<dyn Sink>, notices: Vec<String>) -> io::Result<Self> {
-        if owner.data != data { return Err(io::Error::other("El lock no corresponde a los datos.")); }
+        if owner.data != data.canonicalize()? { return Err(io::Error::other("El lock no corresponde a los datos.")); }
         let setup = Arc::new(SetupQueue::start(None, data.join("logs"), sink.clone()));
         let shared = Arc::new(Mutex::new(Shared { data_dir: data, config, state }));
         let worker = Worker::start(shared.clone(), sink.clone(), setup.clone());
-        Ok(Self { core: Arc::new(Core { shared, worker, setup, sink, notices: Mutex::new(notices), watcher: Mutex::new(None) }), _lock: owner._lock.try_clone()? })
+        Ok(Self { core: Arc::new(Core { admission: Mutex::new(()), shared, worker, setup, sink, notices: Mutex::new(notices), watcher: Mutex::new(None) }), _lock: owner._lock.try_clone()? })
     }
 
     pub fn headless(owner: &Owner, data: &Path, sink: Arc<dyn Sink>) -> io::Result<Self> {
-        if owner.data != data { return Err(io::Error::other("El lock no corresponde a los datos.")); }
+        if owner.data != data.canonicalize()? { return Err(io::Error::other("El lock no corresponde a los datos.")); }
         if !data.join("config.json").is_file() { return Err(io::Error::other("PENAPP todavía no está configurado.")); }
         let config = Config::load(data).map_err(io::Error::other)?;
         let mut state = State::load(data).map_err(io::Error::other)?;
-        let notices = reconcile(&config, &mut state, data, true);
+        let notices = reconcile(&config, &mut state, data, false);
         state.save(data).map_err(io::Error::other)?;
         Self::from_loaded(owner, data.to_path_buf(), config, state, sink, notices)
     }
@@ -205,15 +208,19 @@ fn handle_inner(core: &Arc<Core>, message: &str) -> Result<String, String> {
         "return" => JobKind::Return { use_mac: false },
         _ => return Err("Operación desconocida.".into()),
     };
-    let (key, paths) = {
+    let (key, paths, before_mac, before_drive, rx) = {
+        let _gate = core.admission.lock().unwrap_or_else(|e| e.into_inner());
         let sh = core.shared.lock().unwrap_or_else(|e| e.into_inner());
         let (p, r) = sh.config.projects.iter().flat_map(|p| p.repos.iter().map(move |r| (p, r)))
             .find(|(p, r)| repo_key(&p.id, &r.path) == id).ok_or("ID desconocido: consultá `pen list`.")?;
-        (RepoKey { project: p.id.clone(), repo: r.path.clone() }, sh.config.repo_paths(&p.id, &r.path).map_err(|e| e.to_string())?)
+        let key = RepoKey { project: p.id.clone(), repo: r.path.clone() };
+        let paths = sh.config.repo_paths(&p.id, &r.path).map_err(|e| e.to_string())?;
+        drop(sh);
+        let before_mac = free_bytes(&paths.mac_root).ok();
+        let before_drive = free_bytes(&paths.drive_root).ok();
+        let rx = core.worker.enqueue_cli(kind, key.clone())?;
+        (key, paths, before_mac, before_drive, rx)
     };
-    let before_mac = free_bytes(&paths.mac_root).ok();
-    let before_drive = free_bytes(&paths.drive_root).ok();
-    let rx = core.worker.enqueue_cli(kind, key.clone())?;
     let (result, notices) = rx.recv().map_err(|_| "Se perdió el resultado; verificá la app antes de reintentar.".to_string())?;
     core.worker.wait_idle();
     core.setup.wait_idle();
@@ -221,6 +228,9 @@ fn handle_inner(core: &Arc<Core>, message: &str) -> Result<String, String> {
     let after_drive = free_bytes(&paths.drive_root).ok();
     let space = |n: Option<u64>| n.map(human_bytes).unwrap_or_else(|| "desconocido".into());
     let mut text = format!("Ruta Mac: {}\nLibres Mac: {} → {}; disco: {} → {}", paths.mac.display(), space(before_mac), space(after_mac), space(before_drive), space(after_drive));
+    for notice in core.notices.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        text.push_str(&format!("\nAviso: {notice}"));
+    }
     for notice in notices { text.push_str(&format!("\nAviso: {notice}")); }
     let pending = core.shared.lock().unwrap_or_else(|e| e.into_inner()).state.repos
         .get(&repo_key(&key.project, &key.repo)).is_some_and(|s| !s.pending_clean.is_empty());
@@ -230,13 +240,27 @@ fn handle_inner(core: &Arc<Core>, message: &str) -> Result<String, String> {
     }
     match result {
         JobResult::Ok => {
-            if action == "bring" && let SetupStatus::Failed { message, .. } = core.setup.status(&key) {
-                return Err(format!("Repo copiado, pero falló la preparación: {message}\n{text}"));
+            if action == "bring" && let SetupStatus::Failed { step, .. } = core.setup.status(&key) {
+                return Err(format!("Repo copiado, pero falló la preparación (paso {step}); revisá el log en la app.\n{text}"));
             }
             Ok(text)
         }
         JobResult::Conflicts { .. } => Err(format!("Hay conflictos; la copia de la Mac sigue intacta. Abrí la app para resolverlos.\n{text}")),
         JobResult::Error { message } => Err(format!("{message}\n{text}")),
         JobResult::Cancelled => Err(format!("Operación cancelada o quitada de la cola.\n{text}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removing_socket_directory_does_not_release_owner_lock() {
+        let t = tempfile::tempdir().unwrap();
+        let owner = Owner::try_acquire(t.path()).unwrap().unwrap();
+        std::fs::remove_dir(directory(t.path()).unwrap()).unwrap();
+        assert!(Owner::try_acquire(t.path()).unwrap().is_none());
+        drop(owner);
     }
 }

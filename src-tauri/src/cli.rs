@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::os::unix::fs::MetadataExt;
 
 const BEGIN: &str = "<!-- PENAPP:BEGIN -->";
 const END: &str = "<!-- PENAPP:END -->";
@@ -91,10 +92,10 @@ fn init(cwd: &Path, data: &Path) -> Result<(), String> {
         }
     }
     let path = root.join("AGENTS.md");
-    let old = match std::fs::symlink_metadata(&path) {
+    let (old, original) = match std::fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return Err("AGENTS.md no es un archivo regular; no lo modificaré.".into()),
-        Ok(_) => std::fs::read_to_string(&path).map_err(|e| format!("No pude leer AGENTS.md: {e}"))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Ok(meta) => (std::fs::read_to_string(&path).map_err(|e| format!("No pude leer AGENTS.md: {e}"))?, Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), None),
         Err(e) => return Err(format!("No pude consultar AGENTS.md: {e}")),
     };
     let updated = match (old.match_indices(BEGIN).collect::<Vec<_>>().as_slice(), old.match_indices(END).collect::<Vec<_>>().as_slice()) {
@@ -107,19 +108,34 @@ fn init(cwd: &Path, data: &Path) -> Result<(), String> {
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)
             .map_err(|e| format!("No pude crear el temporal: {e}"))?;
         let result = (|| -> std::io::Result<()> {
-            if let Ok(meta) = std::fs::symlink_metadata(&path) {
-                if !meta.is_file() { return Err(std::io::Error::other("AGENTS.md dejó de ser un archivo regular")); }
+            if let Some(meta) = &original {
                 file.set_permissions(meta.permissions())?;
             }
             file.write_all(updated.as_bytes())?;
             file.sync_all()?;
-            std::fs::rename(&tmp, &path)
+            publish_agents(&tmp, &path, &old, original.as_ref())
         })();
         if result.is_err() { let _ = std::fs::remove_file(&tmp); }
         result.map_err(|e| format!("No pude guardar AGENTS.md: {e}"))?;
     }
     println!("Instrucciones PENAPP en {}", path.display());
     Ok(())
+}
+
+fn publish_agents(tmp: &Path, path: &Path, old: &str, original: Option<&std::fs::Metadata>) -> std::io::Result<()> {
+    if let Some(original) = original {
+        let now = std::fs::symlink_metadata(path)?;
+        if !now.is_file() || now.dev() != original.dev() || now.ino() != original.ino()
+            || now.mtime() != original.mtime() || now.mtime_nsec() != original.mtime_nsec()
+            || now.ctime() != original.ctime() || now.ctime_nsec() != original.ctime_nsec()
+            || std::fs::read(path)? != old.as_bytes() {
+            return Err(std::io::Error::other("AGENTS.md cambió durante la operación; no lo modifiqué."));
+        }
+        std::fs::rename(tmp, path)
+    } else {
+        std::fs::hard_link(tmp, path)?;
+        std::fs::remove_file(tmp)
+    }
 }
 
 fn list(data: &Path, filter: Option<&String>) -> Result<(), String> {
@@ -143,9 +159,12 @@ fn list(data: &Path, filter: Option<&String>) -> Result<(), String> {
 
 fn status(data: &Path) -> Result<(), String> {
     let config = load_config(data)?;
+    let mut devices = std::collections::HashSet::new();
+    if let Ok(meta) = std::fs::metadata("/") { devices.insert(meta.dev()); }
     let free = free_bytes(&config.mac_root).or_else(|_| free_bytes(Path::new("/"))).map_err(|e| e.to_string())?;
     println!("Mac: {} libres; raíz {}", human_bytes(free), config.mac_root.display());
     for drive in &config.drives {
+        if let Ok(meta) = std::fs::metadata(&drive.root) { devices.insert(meta.dev()); }
         match free_bytes(&drive.root) {
             Ok(n) => println!("{}: {} libres; raíz {}", drive.name, human_bytes(n), drive.root.display()),
             Err(_) => println!("{}: desconectado o carpeta ausente; raíz {}", drive.name, drive.root.display()),
@@ -154,8 +173,32 @@ fn status(data: &Path) -> Result<(), String> {
     if let Ok(entries) = std::fs::read_dir("/Volumes") {
         for entry in entries.flatten() {
             let path = entry.path();
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            if !devices.insert(meta.dev()) { continue; }
             if let Ok(n) = free_bytes(&path) { println!("Disco {}: {} libres", path.display(), human_bytes(n)); }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_detects_concurrent_edit_and_does_not_overwrite_new_file() {
+        let t = tempfile::tempdir().unwrap();
+        let dest = t.path().join("AGENTS.md");
+        let tmp = t.path().join("nuevo");
+        std::fs::write(&dest, "original").unwrap();
+        let original = std::fs::symlink_metadata(&dest).unwrap();
+        std::fs::write(&tmp, "cambio pen").unwrap();
+        std::fs::write(&dest, "edición ajena").unwrap();
+        assert!(publish_agents(&tmp, &dest, "original", Some(&original)).is_err());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "edición ajena");
+        std::fs::remove_file(&dest).unwrap();
+        std::fs::write(&dest, "otro archivo").unwrap();
+        assert!(publish_agents(&tmp, &dest, "", None).is_err());
+        assert_eq!(std::fs::read_to_string(dest).unwrap(), "otro archivo");
+    }
 }
