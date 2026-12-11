@@ -201,11 +201,18 @@ fn any_on_mac(sh: &Shared, project: Option<&str>) -> Option<String> {
     })
 }
 
-fn migration_preflight(sh: &Shared) -> Result<(), String> {
-    if sh.state.repos.values().any(|r| matches!(r.location, Location::Mac | Location::Both)) {
-        return Err("Hay repos prestados o con copias en ambos lados: resolvelos antes de migrar.".into());
+/// Ningún repo prestado ni con copia en la Mac. Con `project`, solo los de ese proyecto (Vault);
+/// sin él, toda la biblioteca (migrar).
+fn migration_preflight(sh: &Shared, project: Option<&str>) -> Result<(), String> {
+    let prefix = project.map(|id| repo_key(id, ""));
+    if sh.state.repos.iter().any(|(k, r)| prefix.as_ref().is_none_or(|pre| k.starts_with(pre.as_str())) && matches!(r.location, Location::Mac | Location::Both)) {
+        return Err(if project.is_some() {
+            "Hay repos de este proyecto prestados o con copias en ambos lados: resolvelos primero.".into()
+        } else {
+            "Hay repos prestados o con copias en ambos lados: resolvelos antes de migrar.".into()
+        });
     }
-    for p in &sh.config.projects {
+    for p in sh.config.projects.iter().filter(|p| project.is_none_or(|id| p.id == id)) {
         for r in &p.repos {
             let paths = sh.config.repo_paths(&p.id, &r.path).map_err(s)?;
             if std::fs::symlink_metadata(&paths.mac).is_ok() {
@@ -277,10 +284,9 @@ fn vault_paths(sh: &Shared, id: &str) -> Result<VaultPaths, String> {
     Ok(VaultPaths { project: path, archive: vault.join(format!("{id}.zip")), vault })
 }
 
-fn vault_common(setup: &SetupQueue, sh: &Shared) -> Result<(), String> {
+fn vault_common(sh: &Shared, id: &str) -> Result<(), String> {
     if sh.data_dir.join("migration.json").exists() { return Err("Hay una migración pendiente.".into()); }
-    if setup.busy() { return Err("Hay preparaciones en curso.".into()); }
-    migration_preflight(sh)
+    migration_preflight(sh, Some(id))
 }
 
 /// Tras un archivado confirmado: libera el árbol verificado (si falla solo avisa, el ZIP ya está),
@@ -309,9 +315,9 @@ fn archive_check(p: &Path) -> Result<(), crate::engine::EngineError> {
 /// Lo que un job de Vault necesita, tomado bajo el lock; el trabajo pesado corre sin él.
 struct VaultJob { paths: VaultPaths, pending: PathBuf, verified: PathBuf, ex: Excludes }
 
-fn vault_job(m: &Mutex<Shared>, setup: &SetupQueue, id: &str) -> Result<VaultJob, String> {
+fn vault_job(m: &Mutex<Shared>, id: &str) -> Result<VaultJob, String> {
     let sh = lock(m);
-    vault_common(setup, &sh)?;
+    vault_common(&sh, id)?;
     let paths = vault_paths(&sh, id)?;
     let (pending, verified) = crate::engine::vault::staging_dirs(&paths.vault).map_err(s)?;
     Ok(VaultJob { paths, pending, verified, ex: sh.config.excludes.clone() })
@@ -329,8 +335,8 @@ fn restore_unlocked(m: &Mutex<Shared>, sink: &dyn Sink, j: &VaultJob, id: &str) 
 
 /// Corre un job de Vault desde la cola. Con el job en la cola, los comandos que cambian la
 /// config de ese proyecto se niegan (`transfer_in_queue`), así que el ZIP se arma sin el lock.
-pub fn run_vault_job(m: &Mutex<Shared>, sink: &dyn Sink, setup: &SetupQueue, kind: &JobKind, id: &str) -> Result<(), String> {
-    let j = vault_job(m, setup, id)?;
+pub fn run_vault_job(m: &Mutex<Shared>, sink: &dyn Sink, kind: &JobKind, id: &str) -> Result<(), String> {
+    let j = vault_job(m, id)?;
     let cut = j.pending.join(format!("{id}.archivar"));
     match kind {
         JobKind::Archive => {
@@ -358,7 +364,7 @@ pub fn run_vault_job(m: &Mutex<Shared>, sink: &dyn Sink, setup: &SetupQueue, kin
 fn enqueue_vault(c: &Core, kind: JobKind, id: String) -> Result<(), String> {
     {
         let sh = lock(&c.shared);
-        vault_common(&c.setup, &sh)?;
+        vault_common(&sh, &id)?;
         vault_paths(&sh, &id)?;
     }
     c.worker.enqueue(kind, RepoKey { project: id, repo: String::new() }).map(|_| ())
@@ -855,7 +861,7 @@ pub async fn migrate_drive(core: Cx<'_>) -> Result<(), String> {
         let _gate = c.migration_gate.lock().unwrap_or_else(|e| e.into_inner());
         c.worker.with_idle(|sh| {
             if c.setup.busy() { return Err("Hay preparaciones en curso.".into()); }
-            migration_preflight(sh)?;
+            migration_preflight(sh, None)?;
             let root = &sh.config.drives.first().ok_or("No hay disco configurado.")?.root;
             if sh.data_dir.join("migration.json").exists() && (!root.is_dir() || root.ends_with("penapp/workdir")) {
                 crate::migration::recover(&sh.data_dir, &mut sh.config).map_err(s)?;
@@ -1411,9 +1417,12 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let mut sh = Shared { data_dir: t.path().to_path_buf(), config: Config::default(), state: State::default() };
         sh.state.repos.insert("p/r".into(), RepoState { location: Location::Both, pending_clean: vec![] });
-        assert!(migration_preflight(&sh).is_err());
+        assert!(migration_preflight(&sh, None).is_err());
+        assert!(migration_preflight(&sh, Some("p")).is_err());
         sh.state.repos.get_mut("p/r").unwrap().location = Location::Mac;
-        assert!(migration_preflight(&sh).is_err());
+        assert!(migration_preflight(&sh, None).is_err());
+        // Vault solo mira su proyecto: un repo prestado de otro no lo frena.
+        assert!(migration_preflight(&sh, Some("otro")).is_ok());
     }
 
     #[test]

@@ -466,7 +466,8 @@ mismo (montaje y dispositivo); si falla, el intent se conserva y el próximo arr
 La elección del volumen en bienvenida todavía no está implementada.
 
 **Vault** (`penapp/vault/<id>.zip`, manual, un proyecto entero del pendrive):
-- *Archivar* exige: ningún repo prestado ni con copia en la Mac, cola y preparaciones ociosas,
+- *Archivar* exige: ningún repo **de ese proyecto** prestado ni con copia en la Mac (los de otros
+  proyectos no importan; restaurar exige lo mismo),
   ningún worktree fuera del proyecto y ningún proceso con archivos abiertos ahí. Se crea el ZIP
   (temporal + rename sin pisar, verificado en streaming contra el origen), se mueve el proyecto
   entero con `renameatx_np(EXCL)` a un staging propio del mismo volumen (`.penapp-pending`), se

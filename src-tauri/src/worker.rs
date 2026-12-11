@@ -294,7 +294,7 @@ impl Inner {
     fn run_job(&self, job: &JobInfo, cancel: &Cancel, cli: bool) -> JobResult {
         let err = |m: String| JobResult::Error { message: m };
         if is_vault(&job.kind) {
-            return match crate::commands::run_vault_job(&self.shared, &*self.sink, &self.setup, &job.kind, &job.repo.project) {
+            return match crate::commands::run_vault_job(&self.shared, &*self.sink, &job.kind, &job.repo.project) {
                 Ok(()) => JobResult::Ok,
                 Err(m) => err(m),
             };
