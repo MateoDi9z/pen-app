@@ -157,11 +157,13 @@ mod tests {
     #[test]
     fn bring_handles_odd_names() {
         let e = env("Proj", "repo");
-        for n in ["Icon\r", "ñandú.txt", "con espacio/a b.txt", ".oculto"] {
+        // `Icon\r` (carpetas personalizadas de macOS) no es un nombre válido en Windows.
+        let icon = if cfg!(windows) { "Icon" } else { "Icon\r" };
+        for n in [icon, "ñandú.txt", "con espacio/a b.txt", ".oculto"] {
             write(&e.paths.drive, n, "c");
         }
         bring(&e.paths, &Excludes::default(), &noop_progress(), &Cancel::default()).unwrap();
-        assert!(e.paths.mac.join("Icon\r").exists());
+        assert!(e.paths.mac.join(icon).exists());
         assert_eq!(walk_of(&e.paths.mac), walk_of(&e.paths.drive));
     }
 
@@ -229,7 +231,7 @@ mod tests {
         assert!(e.paths.drive.join(".worktrees/wt/node_modules/x").exists());
         // los enlaces de la Mac quedan arreglados (W1)
         let common = git_out(&e.paths.mac.join(".worktrees/wt"), &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-        assert_eq!(fs::canonicalize(common).unwrap(), fs::canonicalize(e.paths.mac.join(".git")).unwrap());
+        assert_eq!(dunce::canonicalize(common).unwrap(), dunce::canonicalize(e.paths.mac.join(".git")).unwrap());
     }
 
     #[test]
@@ -252,6 +254,6 @@ mod tests {
             &e.paths.mac.join(".worktrees/wt"),
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         );
-        assert_eq!(fs::canonicalize(common).unwrap(), fs::canonicalize(e.paths.mac.join(".git")).unwrap());
+        assert_eq!(dunce::canonicalize(common).unwrap(), dunce::canonicalize(e.paths.mac.join(".git")).unwrap());
     }
 }

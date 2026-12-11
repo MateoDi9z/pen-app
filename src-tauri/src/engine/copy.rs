@@ -291,7 +291,7 @@ mod tests {
 
     fn root() -> (tempfile::TempDir, std::path::PathBuf) {
         let t = tempfile::tempdir().unwrap();
-        let r = t.path().canonicalize().unwrap();
+        let r = dunce::canonicalize(t.path()).unwrap();
         (t, r)
     }
     fn set_mtime(p: &Path, s: u64, ns: u32) {

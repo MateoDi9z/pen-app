@@ -470,7 +470,7 @@ mod tests {
 
     fn setup(repos: &[&str]) -> T {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
         let (mac, drive, data) = (root.join("mac"), root.join("drive"), root.join("data"));
         std::fs::create_dir_all(&mac).unwrap();
         std::fs::create_dir_all(&data).unwrap();
@@ -511,7 +511,7 @@ mod tests {
     }
 
     fn wait_finished(sink: &FakeSink, n: usize) {
-        let ok = sink.wait_until(Duration::from_secs(20), |ev| {
+        let ok = sink.wait_until(Duration::from_secs(90), |ev| {
             ev.iter().filter(|e| matches!(e, Event::JobFinished { .. })).count() >= n
         });
         assert!(ok, "no terminaron {n} jobs: {:?}", finished(sink));

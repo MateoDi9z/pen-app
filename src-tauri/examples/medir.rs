@@ -84,9 +84,9 @@ fn is_real(dir: &str) -> bool {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
         Err(e) => fail("leer la configuración", e),
     };
-    let dir = Path::new(dir).canonicalize().unwrap_or_else(|e| fail("verificar la carpeta de prueba", e));
+    let dir = dunce::canonicalize(Path::new(dir)).unwrap_or_else(|e| fail("verificar la carpeta de prueba", e));
     cfg.drives.iter().map(|d| d.root.as_path()).chain([cfg.mac_root.as_path()])
-        .filter_map(|r| r.canonicalize().ok())
+        .filter_map(|r| dunce::canonicalize(r).ok())
         .any(|r| dir.starts_with(&r) || r.starts_with(&dir))
 }
 

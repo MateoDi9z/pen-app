@@ -105,13 +105,14 @@ mod tests {
     }
     use std::path::Path;
     #[test] fn guard_rejects_root_parent_relative_and_outside() {
-        let r = Path::new("/tmp/r");
-        assert!(guard(Path::new("/tmp/r"), r).is_err());
-        assert!(guard(Path::new("/tmp/r/a/../b"), r).is_err());
-        assert!(guard(Path::new("/tmp/other/a"), r).is_err());
-        assert!(guard(Path::new("/tmp/rr/a"), r).is_err());
+        let base = Path::new(if cfg!(windows) { r"C:\tmp" } else { "/tmp" });
+        let r = &base.join("r");
+        assert!(guard(r, r).is_err());
+        assert!(guard(&r.join("a/../b"), r).is_err());
+        assert!(guard(&base.join("other/a"), r).is_err());
+        assert!(guard(&base.join("rr/a"), r).is_err());
         assert!(guard(Path::new("a/b"), r).is_err());
-        assert!(guard(Path::new("/tmp/r/a/b"), r).is_ok());
+        assert!(guard(&r.join("a/b"), r).is_ok());
     }
     #[test] fn repo_paths_maps_both_sides() {
         let p = RepoPaths::new(Path::new("/m"), Path::new("/d"), "Acme", "core").unwrap();

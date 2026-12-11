@@ -64,7 +64,7 @@ montaje durante un préstamo, recuperá la ubicación anterior para devolverlo. 
 una desconexión, reconectá el mismo disco, revisá el estado y reintentá; no borres el
 staging ni la copia local para forzar el resultado.
 
-Para usar Vault, la biblioteca migrada vive en `penapp/workdir` y sus ZIP en `penapp/vault`.
+Para usar Vault, la biblioteca vive en `penapp/workdir` y sus ZIP en `penapp/vault`.
 El segundo equipo necesita conocer los mismos identificadores de proyecto y repo para asociar
 los archivos. Si no aparecen, usá el equipo que los registró para restaurarlos; no vacíes
 `vault` ni crees un préstamo sobre una restauración interrumpida.

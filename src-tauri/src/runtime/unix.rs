@@ -64,7 +64,7 @@ impl Listener {
 
 pub(super) fn directory(data: &Path) -> io::Result<PathBuf> {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
-    data.canonicalize()?.hash(&mut hash);
+    dunce::canonicalize(data)?.hash(&mut hash);
     // SAFETY: geteuid no recibe punteros y no modifica memoria.
     let uid = unsafe { libc::geteuid() };
     let dir = PathBuf::from(format!("/tmp/penapp-{uid}-{:016x}", hash.finish()));

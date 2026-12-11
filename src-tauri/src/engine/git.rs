@@ -224,12 +224,12 @@ pub fn outside_worktrees(repo: &Path) -> Result<Vec<PathBuf>> {
     if !out.status.success() {
         return Err(git_failed(&out));
     }
-    let real = fs::canonicalize(repo).at(repo)?;
+    let real = dunce::canonicalize(repo).at(repo)?;
     Ok(String::from_utf8_lossy(&out.stdout)
         .split('\0')
         .filter_map(|l| l.strip_prefix("worktree "))
         .map(PathBuf::from)
-        .filter(|p| !p.canonicalize().unwrap_or_else(|_| p.clone()).starts_with(&real))
+        .filter(|p| !dunce::canonicalize(p).unwrap_or_else(|_| p.clone()).starts_with(&real))
         .collect())
 }
 
@@ -273,6 +273,8 @@ mod tests {
         let path = std::env::var("PATH").unwrap();
         assert_eq!(branch(&b, || &path).unwrap().as_deref(), Some("otra"));
         assert_eq!(branch(&a.join(".worktrees/wt"), || &path).unwrap().as_deref(), Some("wt"));
+        // En Windows se usa el PATH nativo, no el del shell.
+        #[cfg(unix)]
         assert!(branch(&b, || "/no-existe").is_err());
     }
 
@@ -320,13 +322,13 @@ mod tests {
 
     fn common_dir(wt: &Path) -> PathBuf {
         let out = git_out(wt, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-        fs::canonicalize(out).unwrap()
+        dunce::canonicalize(out).unwrap()
     }
 
     #[test]
     fn repair_does_not_touch_external_worktrees() {
         let (t, ext) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (root, ext) = (fs::canonicalize(t.path()).unwrap(), fs::canonicalize(ext.path()).unwrap().join("ext"));
+        let (root, ext) = (dunce::canonicalize(t.path()).unwrap(), dunce::canonicalize(ext.path()).unwrap().join("ext"));
         let a = root.join("a");
         repo_with_worktree(&a);
         git(&a, &["worktree", "add", "-q", ext.to_str().unwrap(), "-b", "ext"]);
@@ -345,19 +347,21 @@ mod tests {
     #[test]
     fn repair_fixes_worktree_whose_gitdir_points_to_dead_path() {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = fs::canonicalize(tmp.path()).unwrap().join("repo");
+        let repo = dunce::canonicalize(tmp.path()).unwrap().join("repo");
         repo_with_worktree(&repo);
         write(&repo, ".worktrees/wt/.git", "gitdir: /no/existe/.git/worktrees/wt\n");
         repair_worktrees(&repo, &[".worktrees/wt".to_string()]).unwrap();
         assert_eq!(common_dir(&repo.join(".worktrees/wt")), repo.join(".git"));
         let back = fs::read_to_string(repo.join(".git/worktrees/wt/gitdir")).unwrap();
-        assert_eq!(back, format!("{}\n", repo.join(".worktrees/wt/.git").display()));
+        assert!(back.ends_with('\n'));
+        // Git en Windows escribe la ruta con `/`: se compara como ruta, no como texto.
+        assert_eq!(Path::new(back.trim_end()), repo.join(".worktrees/wt/.git"));
     }
 
     #[test]
     fn repair_reports_worktree_without_admin_dir_and_fixes_the_rest() {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = fs::canonicalize(tmp.path()).unwrap().join("repo");
+        let repo = dunce::canonicalize(tmp.path()).unwrap().join("repo");
         repo_with_worktree(&repo);
         write(&repo, ".worktrees/otro/.git", "gitdir: /x/.git/worktrees/otro\n");
         write(&repo, ".worktrees/wt/.git", "gitdir: /no/existe/.git/worktrees/wt\n");
@@ -370,7 +374,7 @@ mod tests {
     #[test]
     fn repair_writes_nothing_when_the_check_fails() {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = fs::canonicalize(tmp.path()).unwrap().join("repo");
+        let repo = dunce::canonicalize(tmp.path()).unwrap().join("repo");
         repo_with_worktree(&repo);
         let broken = "gitdir: /no/existe/.git/worktrees/wt\n";
         write(&repo, ".worktrees/wt/.git", broken);
@@ -385,7 +389,7 @@ mod tests {
     #[test]
     fn outside_worktrees_lists_only_external_ones() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
         let repo = root.join("repo");
         repo_with_worktree(&repo);
         git(&repo, &["worktree", "add", "-q", root.join("fuera").to_str().unwrap(), "-b", "ext"]);
@@ -395,7 +399,7 @@ mod tests {
     #[test]
     fn lists_and_removes_worktrees_only_inside_root() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         let repo = root.join("drive/repo");
         repo_with_worktree(&repo);
         let gone = root.join("drive/borrado");

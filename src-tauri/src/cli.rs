@@ -85,16 +85,15 @@ fn init(cwd: &Path, data: &Path) -> Result<(), String> {
         .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_COMMON_DIR")
         .current_dir(cwd).output().map_err(|e| format!("No pude ejecutar git: {e}"))?;
     if !out.status.success() { return Err("No estás en un checkout Git local.".into()); }
-    let root = PathBuf::from(std::str::from_utf8(&out.stdout).map_err(|e| e.to_string())?.trim_end_matches(['\r', '\n']))
-        .canonicalize().map_err(|e| format!("No pude resolver el checkout: {e}"))?;
-    let cwd = cwd.canonicalize().map_err(|e| format!("No pude resolver la carpeta actual: {e}"))?;
+    let root = dunce::canonicalize(std::str::from_utf8(&out.stdout).map_err(|e| e.to_string())?.trim_end_matches(['\r', '\n'])).map_err(|e| format!("No pude resolver el checkout: {e}"))?;
+    let cwd = dunce::canonicalize(cwd).map_err(|e| format!("No pude resolver la carpeta actual: {e}"))?;
     if !cwd.starts_with(&root) { return Err("El checkout Git no contiene la carpeta actual.".into()); }
     #[cfg(target_os = "macos")]
     if root.starts_with("/Volumes") { return Err("No trabajes dentro del pendrive; usá la copia local.".into()); }
     if data.join("config.json").exists() {
         let config = load_config(data)?;
         for drive in config.drives {
-            if let Ok(drive) = drive.root.canonicalize()
+            if let Ok(drive) = dunce::canonicalize(&drive.root)
                 && root.starts_with(drive) {
                     return Err("El checkout está dentro del pendrive; usá la copia local.".into());
                 }
@@ -334,7 +333,7 @@ pub fn run_launcher(args: &[std::ffi::OsString]) -> Result<i32, String> {
 #[cfg(windows)]
 pub fn install_pen(exe: &Path, bin: &Path, shell_path: &str) -> Result<String, String> {
     use std::fs;
-    let exe = exe.canonicalize().map_err(|e| format!("No pude localizar PENAPP: {e}"))?;
+    let exe = dunce::canonicalize(exe).map_err(|e| format!("No pude localizar PENAPP: {e}"))?;
     let link = bin.join("pen.exe");
     let installed = |path: &Path| match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),

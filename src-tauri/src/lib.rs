@@ -5,7 +5,6 @@ pub mod drive;
 pub mod engine;
 pub mod events;
 pub mod library;
-pub mod migration;
 pub mod runtime;
 pub mod setup;
 pub mod state;
@@ -41,7 +40,6 @@ fn load_or_quarantine<T: Default>(data_dir: &Path, file: &str, what: &str, load:
 }
 
 pub(crate) fn startup_reconcile(data: &Path, config: &mut Config, state: &mut State) -> engine::Result<Vec<String>> {
-    migration::recover(data, config)?;
     if vault::sync_archived(config) {
         config.save(data)?;
     }
@@ -66,7 +64,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
-            if app.path().app_data_dir()?.canonicalize()? != data_dir.canonicalize()? {
+            if dunce::canonicalize(app.path().app_data_dir()?)? != dunce::canonicalize(&data_dir)? {
                 return Err("La carpeta de datos no coincide con la protegida por el lock.".into());
             }
             std::fs::create_dir_all(&data_dir)?;
@@ -78,7 +76,7 @@ pub fn run() {
             let mut state: State = load_or_quarantine(&data_dir, "state.json", "el estado", State::load, &mut notices);
             match startup_reconcile(&data_dir, &mut config, &mut state) {
                 Ok(warnings) => notices.extend(warnings),
-                Err(e) => notices.push(format!("Migración pendiente: {e}")),
+                Err(e) => notices.push(format!("No pude reconciliar al arrancar: {e}")),
             }
             let sink: Arc<dyn Sink> = Arc::new(TauriSink(app.handle().clone()));
             let runtime = runtime::Runtime::from_loaded(&owner, data_dir.clone(), config, state, sink, notices)?;
@@ -98,7 +96,6 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_view,
             commands::save_settings,
-            commands::migrate_drive,
             commands::archive_project,
             commands::restore_project,
             commands::retry_vault_op,

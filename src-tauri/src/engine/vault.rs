@@ -140,8 +140,8 @@ fn guard_worktrees(root: &Path) -> Result<()> {
                 if !output.status.success() { return Err(EngineError::Git(String::from_utf8_lossy(&output.stderr).into_owned())); }
                 for path in output.stdout.split(|b| *b == 0).filter_map(|line| line.strip_prefix(b"worktree ")) {
                     let wt = Path::new(std::str::from_utf8(path).map_err(|_| invalid("Ruta de worktree no es UTF-8."))?);
-                    let real = wt.canonicalize().at(wt)?;
-                    if !real.starts_with(root.canonicalize().at(root)?) {
+                    let real = dunce::canonicalize(wt).at(wt)?;
+                    if !real.starts_with(dunce::canonicalize(root).at(root)?) {
                         return Err(invalid(format!("El worktree {} está fuera del proyecto.", wt.display())));
                     }
                 }
@@ -152,7 +152,7 @@ fn guard_worktrees(root: &Path) -> Result<()> {
                     .ok_or_else(|| invalid(format!("Enlace Git inválido: {}", git.display())))?.trim();
                 let path = Path::new(target);
                 let resolved = if path.is_absolute() { path.to_path_buf() } else { dir.join(path) };
-                if !resolved.canonicalize().at(&resolved)?.starts_with(root.canonicalize().at(root)?) {
+                if !dunce::canonicalize(&resolved).at(&resolved)?.starts_with(dunce::canonicalize(root).at(root)?) {
                     return Err(invalid(format!("El enlace Git {} apunta fuera del proyecto.", git.display())));
                 }
             }
@@ -637,7 +637,7 @@ mod tests {
     #[test]
     fn rejects_unportable_names_before_archiving_or_restoring() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         let project = root.join("project");
         fs::create_dir(&project).unwrap();
         fs::write(project.join("NUL.txt"), "conservar").unwrap();
@@ -659,7 +659,7 @@ mod tests {
     #[test]
     fn archive_refuses_an_explicit_acl_before_removing_project() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         let project = root.join("project");
         fs::create_dir(&project).unwrap();
         let secret = project.join(".env");
@@ -681,7 +681,7 @@ mod tests {
     #[test]
     fn archive_excludes_only_safe_regenerable_directories() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         let project = root.join("proyecto");
         let repo = project.join("repo");
         crate::engine::testutil::init_repo(&repo);
@@ -706,7 +706,7 @@ mod tests {
     #[test]
     fn keeps_candidate_when_git_cannot_check_it() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         let project = root.join("proyecto");
         fs::create_dir_all(project.join(".git")).unwrap();
         crate::engine::testutil::write(&project, "node_modules/propio", "datos");
@@ -720,7 +720,7 @@ mod tests {
     #[test]
     fn immutable_filter_verifies_tree_after_its_worktree_links_break() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         let project = root.join("proyecto");
         crate::engine::testutil::repo_with_worktree(&project);
         crate::engine::testutil::write(&project, ".worktrees/wt/node_modules/cache", "x");
@@ -735,7 +735,7 @@ mod tests {
     #[test]
     fn transactional_archive_and_restore_preserve_project_and_remove_zip_after_commit() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         let workdir = root.join("workdir");
         let vault = root.join("vault");
         let pending = root.join("pending");
@@ -760,7 +760,7 @@ mod tests {
     #[test]
     fn transactional_archive_refuses_collision_without_touching_project() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         for n in ["workdir", "vault", "pending", "verified"] { fs::create_dir(root.join(n)).unwrap(); }
         let project = root.join("workdir/proyecto");
         fs::create_dir(&project).unwrap();
@@ -775,7 +775,7 @@ mod tests {
     #[test]
     fn archive_changed_after_move_rolls_back_without_deleting_either_copy() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         for n in ["workdir", "vault", "pending", "verified"] { fs::create_dir(root.join(n)).unwrap(); }
         let project = root.join("workdir/proyecto");
         fs::create_dir(&project).unwrap();
@@ -795,7 +795,7 @@ mod tests {
     #[test]
     fn archive_rolls_back_if_excluded_directory_becomes_a_checkout() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         for n in ["workdir", "vault", "pending", "verified"] { fs::create_dir(root.join(n)).unwrap(); }
         let project = root.join("workdir/proyecto");
         crate::engine::testutil::init_repo(&project);
@@ -816,7 +816,7 @@ mod tests {
     #[test]
     fn restore_refuses_existing_destination_and_preserves_zip() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         for n in ["workdir", "vault", "pending"] { fs::create_dir(root.join(n)).unwrap(); }
         let project = root.join("workdir/proyecto");
         fs::create_dir(&project).unwrap();
@@ -834,7 +834,7 @@ mod tests {
     #[test]
     fn purge_frees_verified_tree_and_zip_restores_identically() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         for n in ["workdir", "vault", "pending", "verified"] { fs::create_dir(root.join(n)).unwrap(); }
         let verified = root.join(".penapp-verified");
         fs::rename(root.join("verified"), &verified).unwrap();
@@ -860,7 +860,7 @@ mod tests {
     #[test]
     fn purge_refuses_other_directories_and_traversal() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         fs::create_dir_all(root.join(".penapp-pending/p")).unwrap();
         fs::create_dir(root.join(".penapp-verified")).unwrap();
         assert!(purge_verified(&root.join(".penapp-pending"), "p").is_err());
@@ -871,7 +871,7 @@ mod tests {
     #[test]
     fn resume_completes_a_cut_archive_or_rolls_it_back() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         for n in ["workdir", "vault", "pending", "verified"] { fs::create_dir(root.join(n)).unwrap(); }
         let project = root.join("workdir/proyecto");
         crate::engine::testutil::repo_with_worktree(&project.join("repo"));
@@ -905,7 +905,7 @@ mod tests {
     #[test]
     fn restore_reuses_identical_leftover_staging_but_never_deletes_a_different_one() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         for n in ["workdir", "vault", "pending"] { fs::create_dir(root.join(n)).unwrap(); }
         let project = root.join("workdir/proyecto");
         crate::engine::testutil::write(&project, "a", "1");
@@ -926,7 +926,7 @@ mod tests {
     #[test]
     fn restore_completes_a_cut_restore_only_if_destination_matches_the_zip() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         for n in ["workdir", "vault", "pending"] { fs::create_dir(root.join(n)).unwrap(); }
         let project = root.join("workdir/proyecto");
         crate::engine::testutil::write(&project, ".env", "secreto");
@@ -941,7 +941,7 @@ mod tests {
     #[test]
     fn restore_keeps_zip_and_project_when_worktree_repair_fails() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         for n in ["workdir", "vault", "pending"] { fs::create_dir(root.join(n)).unwrap(); }
         let project = root.join("workdir/proyecto");
         crate::engine::testutil::repo_with_worktree(&project);
@@ -962,7 +962,7 @@ mod tests {
     #[test]
     fn restore_repairs_worktree_links_of_a_moved_project() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         for n in ["workdir", "vault", "pending"] { fs::create_dir(root.join(n)).unwrap(); }
         let original = root.join("workdir/proyecto");
         crate::engine::testutil::repo_with_worktree(&original.join("repo"));
@@ -973,14 +973,14 @@ mod tests {
         restore_project(&zip, &moved, &root.join("pending/stage")).unwrap();
         crate::engine::testutil::git(&moved.join("repo/.worktrees/wt"), &["status", "--porcelain"]);
         let back = fs::read_to_string(moved.join("repo/.git/worktrees/wt/gitdir")).unwrap();
-        assert!(back.starts_with(moved.to_str().unwrap()), "{back}");
+        assert!(Path::new(back.trim_end()).starts_with(&moved), "{back}");
         assert!(!zip.exists());
     }
 
     #[test]
     fn archive_refuses_external_worktree_before_creating_zip() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         for n in ["workdir", "vault", "pending", "verified"] { fs::create_dir(root.join(n)).unwrap(); }
         let project = root.join("workdir/proyecto");
         crate::engine::testutil::init_repo(&project);
@@ -996,7 +996,7 @@ mod tests {
     #[test]
     fn unfinished_zip_retirement_blocks_new_operations() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         for n in ["workdir", "vault", "pending", "verified"] { fs::create_dir(root.join(n)).unwrap(); }
         fs::create_dir(root.join("vault/.penapp-retirar-interrumpido")).unwrap();
         let project = root.join("workdir/proyecto");
@@ -1011,7 +1011,7 @@ mod tests {
     #[test]
     fn namespace_creation_refuses_symlink() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         let vault = root.join("vault");
         let other = root.join("other");
         fs::create_dir(&vault).unwrap();
@@ -1025,7 +1025,7 @@ mod tests {
     #[test]
     fn roundtrip_project_preserves_git_loose_files_symlinks_and_modes() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         let project = root.join("proyecto");
         fs::create_dir(&project).unwrap();
         crate::engine::testutil::repo_with_worktree(&project.join("repo"));
@@ -1051,7 +1051,7 @@ mod tests {
     #[test]
     fn refuses_existing_archive_and_invalid_zip() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         let project = root.join("proyecto");
         fs::create_dir(&project).unwrap();
         let zip = root.join("archivo.zip");
@@ -1065,7 +1065,7 @@ mod tests {
     #[test]
     fn rejects_zip_traversal_without_writing_outside_staging() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         let zip = root.join("mal.zip");
         let mut writer = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
         writer.set_comment("PENAPP1:755");
@@ -1079,7 +1079,7 @@ mod tests {
     #[test]
     fn rejects_symlink_ancestor() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         let zip = root.join("mal.zip");
         let mut writer = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
         writer.set_comment("PENAPP1:755");
@@ -1094,7 +1094,7 @@ mod tests {
     #[test]
     fn rejects_case_colliding_names() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         let zip = root.join("mal.zip");
         let mut writer = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
         writer.set_comment("PENAPP1:755");
@@ -1108,7 +1108,7 @@ mod tests {
     #[test]
     fn refuses_unsupported_fifo_without_touching_source() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         let project = root.join("proyecto");
         fs::create_dir(&project).unwrap();
         let fifo = project.join("fifo");
@@ -1123,7 +1123,7 @@ mod tests {
     fn rejects_corrupt_zip_without_touching_project() {
         use std::io::{Seek, SeekFrom};
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         let project = root.join("proyecto");
         fs::create_dir(&project).unwrap();
         fs::write(project.join("archivo"), vec![42; 4096]).unwrap();
@@ -1144,7 +1144,7 @@ mod tests {
     #[test]
     fn refuses_existing_staging_without_modifying_it() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         let project = root.join("proyecto");
         let staging = root.join("stage");
         fs::create_dir(&project).unwrap();

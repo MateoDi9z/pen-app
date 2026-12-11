@@ -32,7 +32,6 @@ pub struct Core {
     pub notices: Mutex<Vec<String>>,
     /// Mantiene vivo el watcher de `/Volumes`.
     pub watcher: Mutex<Option<crate::drive::VolumeWatcher>>,
-    pub migration_gate: Mutex<()>,
 }
 
 fn lock(m: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -214,16 +213,11 @@ fn any_on_mac(sh: &Shared, project: Option<&str>) -> Option<String> {
     })
 }
 
-/// Ningún repo prestado ni con copia en la Mac. Con `scope` (id de Vault: `p` o `p/repo`), solo los
-/// de ese proyecto o ese repo; sin él, toda la biblioteca (migrar).
-fn migration_preflight(sh: &Shared, scope: Option<&str>) -> Result<(), String> {
-    let in_scope = |k: &str| scope.is_none_or(|id| if id.contains('/') { k == id } else { k.starts_with(&repo_key(id, "")) });
+/// Ningún repo de `id` (de Vault: `p` o `p/repo`) prestado ni con copia en la Mac.
+fn vault_preflight(sh: &Shared, id: &str) -> Result<(), String> {
+    let in_scope = |k: &str| if id.contains('/') { k == id } else { k.starts_with(&repo_key(id, "")) };
     if sh.state.repos.iter().any(|(k, r)| in_scope(k) && matches!(r.location, Location::Mac | Location::Both)) {
-        return Err(if scope.is_some() {
-            "Hay repos prestados o con copias en ambos lados: resolvelos primero.".into()
-        } else {
-            "Hay repos prestados o con copias en ambos lados: resolvelos antes de migrar.".into()
-        });
+        return Err("Hay repos prestados o con copias en ambos lados: resolvelos primero.".into());
     }
     for p in &sh.config.projects {
         for r in p.repos.iter().filter(|r| in_scope(&repo_key(&p.id, &r.path))) {
@@ -307,11 +301,11 @@ fn vault_paths(sh: &Shared, id: &str) -> Result<VaultPaths, String> {
     let root = &drive.root;
     let volume = volume_of(root).ok_or("No encuentro el volumen extraíble de esta biblioteca.")?;
     if root != &volume.join("penapp/workdir") || !is_mountpoint(&volume)? {
-        return Err("Conectá y migrá el pendrive antes de usar Vault.".into());
+        return Err(format!("Para usar Vault, la carpeta del pendrive tiene que ser {}.", volume.join("penapp/workdir").display()));
     }
-    crate::engine::migration::open_volume(&volume).map_err(s)?;
+    crate::engine::volume::open_volume(&volume).map_err(s)?;
     let mac = sh.config.mac_root.join(&project.dir);
-    // un repo suelto: su copia en la Mac ya la revisa `migration_preflight`
+    // un repo suelto: su copia en la Mac ya la revisa `vault_preflight`
     if repo.is_none() { match std::fs::symlink_metadata(&mac) {
         Ok(m) if m.is_dir() => {
             if std::fs::read_dir(&mac).map_err(s)?.next().transpose().map_err(s)?.is_some() {
@@ -332,8 +326,7 @@ fn vault_paths(sh: &Shared, id: &str) -> Result<VaultPaths, String> {
 }
 
 fn vault_common(sh: &Shared, id: &str) -> Result<(), String> {
-    if sh.data_dir.join("migration.json").exists() { return Err("Hay una migración pendiente.".into()); }
-    migration_preflight(sh, Some(id))
+    vault_preflight(sh, id)
 }
 
 /// Tras un archivado confirmado: libera el árbol verificado (si falla solo avisa, el ZIP ya está),
@@ -795,10 +788,6 @@ pub fn on_volumes_changed(core: &Core) {
     let (warns, clean, connected) = {
         let mut guard_sh = lock(&core.shared);
         let sh = &mut *guard_sh;
-        if sh.data_dir.join("migration.json").exists() {
-            core.notice("Hay una migración pendiente: no se reconciliaron los repos.".into());
-            return;
-        }
         let mut synced = vec![];
         if crate::vault::sync_archived(&mut sh.config) {
             synced.extend(sh.config.save(&sh.data_dir).err().map(|e| e.to_string()));
@@ -845,19 +834,9 @@ fn warp_url(dir: &Path) -> String {
 
 type Cx<'a> = TauriState<'a, Arc<Core>>;
 
-async fn blocking_any<T: Send + 'static>(core: Cx<'_>, f: impl FnOnce(&Core) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+async fn blocking<T: Send + 'static>(core: Cx<'_>, f: impl FnOnce(&Core) -> Result<T, String> + Send + 'static) -> Result<T, String> {
     let c = core.inner().clone();
     tauri::async_runtime::spawn_blocking(move || f(&c)).await.map_err(s)?
-}
-
-async fn blocking<T: Send + 'static>(core: Cx<'_>, f: impl FnOnce(&Core) -> Result<T, String> + Send + 'static) -> Result<T, String> {
-    blocking_any(core, move |c| {
-        let _gate = c.migration_gate.lock().unwrap_or_else(|e| e.into_inner());
-        if lock(&c.shared).data_dir.join("migration.json").exists() {
-            return Err("Hay una migración pendiente; reiniciá PENAPP con el pendrive conectado.".into());
-        }
-        f(c)
-    }).await
 }
 
 fn notify_repos(c: &Core, warns: Vec<String>) {
@@ -867,7 +846,7 @@ fn notify_repos(c: &Core, warns: Vec<String>) {
 
 #[tauri::command]
 pub async fn get_view(core: Cx<'_>) -> Result<View, String> {
-    blocking_any(core, |c| {
+    blocking(core, |c| {
         let config = lock(&c.shared).config.clone();
         let mut results = Vec::new();
         for p in config.projects.iter().filter(|p| !config.archived.contains(&p.id)) {
@@ -905,34 +884,6 @@ pub async fn get_view(core: Cx<'_>) -> Result<View, String> {
         build_view(&sh, &c.setup, queue, notices, &branches)
     })
     .await
-}
-
-#[tauri::command]
-pub async fn migrate_drive(core: Cx<'_>) -> Result<(), String> {
-    blocking_any(core, |c| {
-        let _gate = c.migration_gate.lock().unwrap_or_else(|e| e.into_inner());
-        c.worker.with_idle(|sh| {
-            if c.setup.busy() { return Err("Hay preparaciones en curso.".into()); }
-            migration_preflight(sh, None)?;
-            let disk = sh.config.drives.first().ok_or("No hay disco configurado.")?;
-            let root = &disk.root;
-            if sh.data_dir.join("migration.json").exists() && (!root.is_dir() || root.ends_with("penapp/workdir")) {
-                crate::migration::recover(&sh.data_dir, &mut sh.config).map_err(s)?;
-            } else {
-            let volume = volume_of(root).ok_or("La carpeta anterior no está en un volumen extraíble montado.")?;
-             if disk.status() != DriveStatus::Connected || !is_mountpoint(&volume)? {
-                return Err("Conectá el pendrive antes de migrar.".into());
-            }
-            crate::migration::migrate(&sh.data_dir, &mut sh.config, &volume).map_err(s)?;
-            }
-            let warnings = reconcile(&sh.config, &mut sh.state, &sh.data_dir, false);
-            sh.state.save(&sh.data_dir).map_err(s)?;
-            notify_repos(c, warnings);
-            Ok(())
-        })?;
-        c.sink.emit(Event::DriveChanged);
-        Ok(())
-    }).await
 }
 
 #[tauri::command]
@@ -1174,7 +1125,7 @@ pub async fn remove_worktree(core: Cx<'_>, project: String, repo: String, mac: b
 #[tauri::command]
 /// Instala el lanzador de pen apuntando a la ubicación persistente de la app.
 pub async fn install_cli(core: Cx<'_>) -> Result<String, String> {
-    blocking_any(core, |c| {
+    blocking(core, |c| {
         #[cfg(target_os = "linux")]
         let exe = std::env::var_os("APPIMAGE").map(PathBuf::from)
             .filter(|path| path.is_absolute() && path.is_file())
@@ -1464,24 +1415,22 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     #[test]
-    fn migration_refuses_both_or_lent_state() {
+    fn vault_refuses_lent_or_both_repos_in_its_scope() {
         let t = tempfile::tempdir().unwrap();
         let mut sh = Shared { data_dir: t.path().to_path_buf(), config: Config::default(), state: State::default() };
         sh.state.repos.insert("p/r".into(), RepoState { location: Location::Both, pending_clean: vec![] });
-        assert!(migration_preflight(&sh, None).is_err());
-        assert!(migration_preflight(&sh, Some("p")).is_err());
+        assert!(vault_preflight(&sh, "p").is_err());
         sh.state.repos.get_mut("p/r").unwrap().location = Location::Mac;
-        assert!(migration_preflight(&sh, None).is_err());
         // Vault solo mira su proyecto o su repo: un repo prestado de otro no lo frena.
-        assert!(migration_preflight(&sh, Some("otro")).is_ok());
-        assert!(migration_preflight(&sh, Some("p/r")).is_err());
-        assert!(migration_preflight(&sh, Some("p/otro")).is_ok());
+        assert!(vault_preflight(&sh, "otro").is_ok());
+        assert!(vault_preflight(&sh, "p/r").is_err());
+        assert!(vault_preflight(&sh, "p/otro").is_ok());
     }
 
     #[test]
     fn ordinary_directory_is_not_a_mounted_volume() {
         let t = tempfile::tempdir().unwrap();
-        assert!(!is_mountpoint(&t.path().canonicalize().unwrap()).unwrap());
+        assert!(!is_mountpoint(&dunce::canonicalize(t.path()).unwrap()).unwrap());
     }
 
     #[test]
@@ -1560,9 +1509,11 @@ mod tests {
         sh.state.repos.clear();
         assert!(do_save_settings(&mut sh, &[], "relativa".into(), "N".into(), "/b".into(), Default::default()).is_err());
         // vincular el disco exige que la carpeta exista
-        assert!(do_save_settings(&mut sh, &[], "/a".into(), "N".into(), "/no-existe-penapp".into(), Default::default()).is_err());
-        let b = tempfile::tempdir().unwrap();
-        do_save_settings(&mut sh, &[], "/a".into(), "N".into(), b.path().to_string_lossy().into(), Default::default()).unwrap();
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a: String = a.path().to_string_lossy().into();
+        let missing = b.path().join("no-existe").to_string_lossy().into();
+        assert!(do_save_settings(&mut sh, &[], a.clone(), "N".into(), missing, Default::default()).is_err());
+        do_save_settings(&mut sh, &[], a, "N".into(), b.path().to_string_lossy().into(), Default::default()).unwrap();
         assert_eq!(sh.config.drives[0].root, b.path());
         assert!(sh.config.drives[0].volume_id.is_some());
     }

@@ -56,7 +56,7 @@ pub fn purge_verified(cfg: &Config) -> Vec<String> {
         let verified = vault.join(".penapp-verified");
         if !fs::symlink_metadata(&verified).is_ok_and(|m| m.is_dir()) { continue; }
         let volume = vault.parent().and_then(Path::parent).unwrap_or(&vault);
-        let _mounted = match engine::migration::open_volume(volume) {
+        let _mounted = match engine::volume::open_volume(volume) {
             Ok(fd) => fd,
             Err(e) => {
                 warns.push(format!("No purgué {}: {e}", verified.display()));
@@ -86,7 +86,7 @@ mod tests {
     #[test]
     fn marks_orphan_zip_as_archived_and_unmarks_after_restore() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         fs::create_dir_all(root.join("penapp/workdir")).unwrap();
         fs::create_dir_all(root.join("penapp/vault")).unwrap();
         let mut c = cfg(&root);
@@ -103,7 +103,7 @@ mod tests {
     #[test]
     fn marks_and_unmarks_a_single_archived_repo() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         fs::create_dir_all(root.join("penapp/workdir/P")).unwrap();
         fs::create_dir_all(root.join("penapp/vault")).unwrap();
         let mut c = cfg(&root);
@@ -120,7 +120,7 @@ mod tests {
     #[test]
     fn purges_only_verified_and_keeps_pending() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         let vault = root.join("penapp/vault");
         fs::create_dir_all(root.join("penapp/workdir")).unwrap();
         fs::create_dir_all(vault.join(".penapp-verified/p/sub")).unwrap();

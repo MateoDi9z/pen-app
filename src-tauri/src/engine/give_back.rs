@@ -795,7 +795,7 @@ mod tests {
         let wt = e.paths.drive.join(".worktrees/wt");
         assert!(git_out(&wt, &["status", "--porcelain"]).contains("notas.txt"));
         let common = git_out(&wt, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-        assert_eq!(fs::canonicalize(common).unwrap(), fs::canonicalize(e.paths.drive.join(".git")).unwrap());
+        assert_eq!(dunce::canonicalize(common).unwrap(), dunce::canonicalize(e.paths.drive.join(".git")).unwrap());
     }
 
     #[test]
@@ -821,6 +821,6 @@ mod tests {
             &e.paths.drive.join(".worktrees/wt"),
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         );
-        assert_eq!(fs::canonicalize(common).unwrap(), fs::canonicalize(e.paths.drive.join(".git")).unwrap());
+        assert_eq!(dunce::canonicalize(common).unwrap(), dunce::canonicalize(e.paths.drive.join(".git")).unwrap());
     }
 }

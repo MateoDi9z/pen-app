@@ -158,7 +158,7 @@ mod tests {
 
     fn tmp() -> (tempfile::TempDir, PathBuf) {
         let t = tempfile::tempdir().unwrap();
-        let p = t.path().canonicalize().unwrap();
+        let p = dunce::canonicalize(t.path()).unwrap();
         (t, p)
     }
     fn run(root: &Path) -> WalkOutput {
@@ -282,7 +282,7 @@ mod tests {
     #[test]
     fn walk_skips_sockets() {
         let t = tempfile::Builder::new().prefix("s").tempdir_in("/tmp").unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         let _l = std::os::unix::net::UnixListener::bind(root.join("sock")).unwrap();
         write(&root, "a.txt", "1");
         let o = run(&root);

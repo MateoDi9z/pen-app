@@ -101,7 +101,7 @@ mod tests {
     #[test]
     fn removal_rejects_symlinked_ancestor() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         fs::create_dir_all(root.join("outside/tree")).unwrap();
         fs::write(root.join("outside/tree/file"), "conservar").unwrap();
         std::os::unix::fs::symlink(root.join("outside"), root.join("link")).unwrap();

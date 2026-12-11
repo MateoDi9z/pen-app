@@ -2593,6 +2593,7 @@ name = "penapp"
 version = "0.3.0"
 dependencies = [
  "dirs",
+ "dunce",
  "flate2",
  "libc",
  "notify",

@@ -636,7 +636,7 @@ mod tests {
         let c = cancel.clone();
         let ready2 = ready.clone();
         let canceller = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ready2.exists() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }

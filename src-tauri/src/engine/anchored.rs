@@ -12,8 +12,6 @@ pub(crate) struct Dir {
 }
 
 impl Dir {
-    pub(super) fn path(&self) -> &Path { &self.path }
-
     pub fn open(path: &Path) -> Result<Self> {
         paths::real_ancestors(path)?;
         Ok(Self { file: platform::open_dir(path).at(path)?, path: path.to_path_buf() })

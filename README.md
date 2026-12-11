@@ -48,8 +48,6 @@ equipo mientras trabajás.
 - 🖥️ Abrir cualquier repo en el explorador de archivos o en una terminal con un click.
 - ⬆️ **Se actualiza sola**: al abrir te avisa si hay una versión nueva y la instala con un botón.
 - 👋 **Primera vez guiada**: te pide la carpeta local y la del disco externo, una sola vez.
-- 📁 **Migrar biblioteca** en Ajustes: mueve la carpeta anterior completa a `penapp/workdir` en el
-  mismo volumen y prepara `penapp/vault`. Cerrá los procesos externos y devolvé los repos antes.
 - 🗄️ **Vault**: archivá en un ZIP del pendrive un proyecto entero (Editar proyecto) o un solo repo
   (ícono de caja en la columna del pendrive) y restauralo desde *Vault* cuando lo necesites.
 
