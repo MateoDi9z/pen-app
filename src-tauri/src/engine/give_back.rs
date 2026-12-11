@@ -1,12 +1,13 @@
-use super::copy::{copy_all, full_fsync, remove_path, write_entry};
+use super::copy::{copy_checked, full_fsync, probe, set_dir_mode, write_entry};
 use super::error::{IoCtx, Result, EngineError};
-use super::git::{linked_worktrees, relink_warning, repair_worktrees};
+use super::git::{linked_worktrees, relink_warning};
 use super::fsutil::{MARGIN, free_bytes, unique_name};
-use super::paths::{RepoPaths, guard};
+use super::paths::{RepoPaths, guard, real_ancestors};
+use super::platform::{self, Root};
 use super::progress::{Cancel, Phase, Progress, ProgressFn};
 use super::snapshot::{Kind, Snapshot, diff_paths, kind_of};
 use super::walk::{Excludes, TMP_SUFFIX, WalkOutput, walk};
-use std::{fs, os::unix::fs::FileTypeExt, path::Path};
+use std::{fs, path::Path};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashSet};
 
@@ -33,14 +34,19 @@ pub struct ReturnPlan {
 
 /// Comparación a 3 vías (base = foto al traer). Salida en orden de clave.
 pub fn plan_return(base: &Snapshot, mac: &Snapshot, drive: &Snapshot) -> ReturnPlan {
+    let same = |a: Option<&Kind>, b: Option<&Kind>| match (a, b) {
+        (Some(a), Some(b)) => a.equivalent(b),
+        (None, None) => true,
+        _ => false,
+    };
     let paths: BTreeSet<&String> = base.keys().chain(mac.keys()).chain(drive.keys()).collect();
     let mut plan = ReturnPlan::default();
     for p in paths {
         let (s, m, d) = (base.get(p), mac.get(p), drive.get(p));
-        if m == d {
+        if same(m, d) {
             continue;
         }
-        if d == s {
+        if same(d, s) {
             plan.actions.push(if m.is_some() { Action::Write(p.clone()) } else { Action::Delete(p.clone()) });
         } else {
             plan.conflicts.push(Conflict { path: p.clone(), base: s.cloned(), mac: m.cloned(), drive: d.cloned() });
@@ -65,18 +71,8 @@ fn emit(progress: ProgressFn, phase: Phase) {
     progress(&Progress { phase, files_done: 0, files_total: 0, bytes_done: 0, bytes_total: 0 });
 }
 
-fn drive_root_present(p: &RepoPaths) -> Result<()> {
-    if p.drive_root.is_dir() {
-        return Ok(());
-    }
-    Err(EngineError::Io {
-        path: p.drive_root.clone(),
-        source: std::io::Error::new(std::io::ErrorKind::NotFound, "el pendrive no está disponible"),
-    })
-}
-
 fn is_dir(k: Option<&Kind>) -> Option<bool> {
-    k.map(|k| matches!(k, Kind::Dir))
+    k.map(|k| k.dir_mode().is_some())
 }
 
 /// Devuelve el repo al pendrive; solo al verificar que D == M mueve la copia de la Mac a la papelera,
@@ -90,31 +86,56 @@ pub fn give_back(
     progress: ProgressFn,
     cancel: &Cancel,
 ) -> Result<ReturnOutcome> {
-    drive_root_present(p)?;
+    guard(&p.drive, &p.drive_root)?;
+    guard(&p.mac, &p.mac_root)?;
+    let volume = Root::open(&p.drive_root)?;
+    let local = Root::open(&p.mac_root)?;
+    let source = Root::open(&p.mac)?;
+    if source.volume() != local.volume() {
+        return Err(EngineError::Guard("el repo local está en otro volumen".into()));
+    }
     emit(progress, Phase::Scanning);
+    let check_roots = || { volume.check()?; local.check()?; source.check() };
+    check_roots()?;
     let mw = walk(&p.mac, ex, cancel)?;
     refuse_unverified(&mw.unverified_dirs, base)?;
     let mut mac = mw.snapshot;
-    let drive = if p.drive.exists() {
-        let w = walk(&p.drive, ex, cancel)?;
-        refuse_unverified(&w.unverified_dirs, base)?;
-        for t in &w.stale_tmp {
-            remove_path(&p.drive.join(t), &p.drive)?;
-        }
-        w.snapshot
-    } else {
-        Snapshot::new()
+    let target = match fs::symlink_metadata(&p.drive) {
+        Ok(_) => Some(Root::open(&p.drive)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).at(&p.drive),
     };
+    if target.as_ref().is_some_and(|t| t.volume() != volume.volume()) {
+        return Err(EngineError::Guard("el repo de destino está en otro volumen".into()));
+    }
+    let check = || {
+        check_roots()?;
+        if let Some(t) = &target { t.check()?; }
+        Ok(())
+    };
+    let dw = if target.is_some() { walk(&p.drive, ex, cancel)? } else { WalkOutput::default() };
+    refuse_unverified(&dw.unverified_dirs, base)?;
+    let drive = dw.snapshot;
     let mut plan = plan_return(base, &mac, &drive);
+    if policy == ConflictPolicy::Stop && !plan.conflicts.is_empty() {
+        return Ok(ReturnOutcome::Conflicts(plan.conflicts));
+    }
+    let mode = platform::mode(&fs::symlink_metadata(&p.mac).at(&p.mac)?);
+    if target.is_some() && platform::mode(&fs::symlink_metadata(&p.drive).at(&p.drive)?) != mode {
+        return Err(EngineError::Guard(format!("los permisos de {} difieren de la copia local", p.drive.display())));
+    }
+    probe(&p.drive_root, &p.drive, &mac, &drive, mode, &check)?;
     if !plan.conflicts.is_empty() {
         match policy {
             ConflictPolicy::Stop => return Ok(ReturnOutcome::Conflicts(plan.conflicts)),
             ConflictPolicy::UseMac => {
                 guard(backup_dir, &p.drive_root)?;
                 for c in &plan.conflicts {
+                    check()?;
                     if let Some(k @ (Kind::File { .. } | Kind::Symlink { .. })) = &c.drive {
                         let dst = backup_dir.join(&c.path);
                         if let Some(parent) = dst.parent() {
+                            real_ancestors(parent)?;
                             fs::create_dir_all(parent).at(parent)?;
                         }
                         write_entry(&p.drive.join(&c.path), &dst, k, true)?;
@@ -137,8 +158,22 @@ pub fn give_back(
         return Err(EngineError::NoSpace { needed: bytes, free });
     }
     cancel.check()?;
-    drive_root_present(p)?;
-    fs::create_dir_all(&p.drive).at(&p.drive)?;
+    check()?;
+    let new_target = if target.is_none() {
+        guard(&p.drive, &p.drive_root)?;
+        if let Some(parent) = p.drive.parent() { fs::create_dir_all(parent).at(parent)?; }
+        fs::create_dir(&p.drive).at(&p.drive)?;
+        Some(Root::open(&p.drive)?)
+    } else { None };
+    let target_guard = target.as_ref().or(new_target.as_ref())
+        .ok_or_else(|| EngineError::Guard("falta el destino".into()))?;
+    let check = || { check_roots()?; target_guard.check() };
+    for t in &dw.stale_tmp {
+        check()?;
+        let path = p.drive.join(t);
+        guard(&path, &p.drive)?;
+        super::clean::remove_tree_checked(&path, target_guard, cancel)?;
+    }
 
     let mut removals: Vec<&String> = plan
         .actions
@@ -155,18 +190,29 @@ pub fn give_back(
         b.matches('/').count().cmp(&a.matches('/').count()).then_with(|| b.cmp(a))
     });
     for x in removals {
-        remove_path(&p.drive.join(x), &p.drive)?;
+        cancel.check()?;
+        check()?;
+        let path = p.drive.join(x);
+        guard(&path, &p.drive)?;
+        super::clean::remove_tree_checked(&path, target_guard, cancel)?;
     }
-    copy_all(&p.mac, &p.drive, &mut mac, &write_paths, true, progress, cancel)?;
+    copy_checked(&p.mac, &p.drive, &mut mac, &write_paths, true, progress, cancel, &check)?;
+    check()?;
+    // No se cambia silenciosamente el permiso del directorio raíz de un repo ya existente.
+    if new_target.is_some() { set_dir_mode(&p.drive, mode, true)?; }
+    if platform::mode(&fs::symlink_metadata(&p.drive).at(&p.drive)?) != mode {
+        return Err(EngineError::VerifyFailed(vec![p.drive.display().to_string()]));
+    }
     full_fsync(&p.drive)?;
 
     emit(progress, Phase::Verifying);
+    check()?;
     let dw = walk(&p.drive, ex, cancel)?;
     let m2 = walk(&p.mac, ex, cancel)?;
     refuse_unverified(&dw.unverified_dirs, base)?;
     refuse_unverified(&m2.unverified_dirs, base)?;
-    let d2 = dw.snapshot;
-    let diff = diff_paths(&m2.snapshot, &d2);
+    let d2 = &dw.snapshot;
+    let diff = diff_paths(&m2.snapshot, d2);
     if !diff.is_empty() {
         return Err(EngineError::VerifyFailed(diff));
     }
@@ -177,21 +223,25 @@ pub fn give_back(
     let rescue = private_dir(&p.mac_root, &[".penapp", "rescate"]).at(&p.mac_root)?;
     let moved = rescue.join(unique_name());
     emit(progress, Phase::Finishing);
-    fs::rename(&p.mac, &moved).at(&moved)?;
-    let changed = changed_since(&moved, &m2, ex);
+    check()?;
+    drop(source);
+    platform::publish(&p.mac, &moved)?;
+    let mut changed = changed_since(&moved, &m2, ex);
+    if let Err(e) = volume.check().and_then(|()| target_guard.check()) { changed.push(e.to_string()); }
+    else { changed.extend(changed_since(&p.drive, &dw, ex)); }
     if !changed.is_empty() {
         return Err(failed_release(p, &moved, changed));
     }
-    if let Err(e) = private_dir(&p.mac_root, &[".penapp", "trash", "verified"])
-        .and_then(|trash| fs::rename(&moved, trash.join(unique_name()))) {
+    if let Err(e) = private_dir(&p.mac_root, &[".penapp", "trash", "verified"]).at(&p.mac_root)
+        .and_then(|trash| platform::publish(&moved, &trash.join(unique_name()))) {
         return Err(failed_release(p, &moved, vec![format!("No pude guardar la copia verificada en la papelera: {e}")]));
     }
 
     // Los worktrees del pendrive tienen que apuntar al .git del pendrive.
     let mut warnings = Vec::new();
-    match linked_worktrees(&p.drive, &d2) {
+    match linked_worktrees(&p.drive, d2) {
         Ok(wts) => {
-            if let Err(err) = repair_worktrees(&p.drive, &wts) {
+            if let Err(err) = super::git::repair_worktrees_with(&p.drive, &wts, &|| { volume.check()?; target_guard.check() }) {
                 warnings.push(relink_warning(&p.drive, &err, "traé el repo y volvé a devolverlo"));
             }
         }
@@ -222,9 +272,10 @@ fn changed_since(moved: &Path, w: &WalkOutput, ex: &Excludes) -> Vec<String> {
     let mut out: Vec<String> =
         w.snapshot.iter().filter(|(k, v)| kind_of(&at(k)).ok().as_ref() != Some(*v)).map(|(k, _)| k.clone()).collect();
     let skip: HashSet<&String> = w.regen_dirs.iter().chain(&w.unverified_dirs).collect();
-    let dirs = std::iter::once("").chain(w.snapshot.iter().filter(|(_, v)| matches!(v, Kind::Dir)).map(|(k, _)| k.as_str()));
+    let dirs = std::iter::once("").chain(w.snapshot.iter().filter(|(_, v)| v.dir_mode().is_some()).map(|(k, _)| k.as_str()));
     for rel in dirs {
-        let Ok(entries) = fs::read_dir(at(rel)) else {
+        let dir = at(rel);
+        let Ok(entries) = real_ancestors(&dir).and_then(|()| fs::read_dir(&dir).at(&dir)) else {
             out.push(if rel.is_empty() { ".".into() } else { rel.into() });
             continue;
         };
@@ -235,7 +286,7 @@ fn changed_since(moved: &Path, w: &WalkOutput, ex: &Excludes) -> Vec<String> {
             };
             let name = entry.file_name().to_string_lossy().into_owned();
             let key = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
-            let special = entry.file_type().is_ok_and(|t| t.is_socket() || t.is_fifo() || t.is_block_device() || t.is_char_device());
+            let special = entry.metadata().is_ok_and(|m| platform::special(&m));
             let ignored = special || name.ends_with(TMP_SUFFIX) || ex.files.contains(&name) || skip.contains(&key);
             if !ignored && !w.snapshot.contains_key(&key) {
                 out.push(key);
@@ -257,7 +308,7 @@ fn failed_release(p: &RepoPaths, moved: &Path, mut diff: Vec<String>) -> EngineE
             Err(e) => format!("no pude apartar {} ({e})", p.mac.display()),
         });
     }
-    if let Err(e) = fs::rename(moved, &p.mac) {
+    if let Err(e) = platform::publish(moved, &p.mac) {
         // La papelera se vacía sola: la copia completa no se puede quedar ahí.
         diff.insert(0, match to_rescue(p, moved) {
             Ok(r) => format!("no pude volver tu copia completa a {} ({e}): quedó en {}", p.mac.display(), r.display()),
@@ -270,7 +321,7 @@ fn failed_release(p: &RepoPaths, moved: &Path, mut diff: Vec<String>) -> EngineE
 /// Mueve `from` a `mac_root/.penapp/rescate/<único>`, que nada borra solo.
 fn to_rescue(p: &RepoPaths, from: &Path) -> std::io::Result<std::path::PathBuf> {
     let dst = private_dir(&p.mac_root, &[".penapp", "rescate"])?.join(unique_name());
-    fs::rename(from, &dst)?;
+    platform::publish(from, &dst).map_err(std::io::Error::other)?;
     Ok(dst)
 }
 
@@ -283,7 +334,7 @@ fn private_dir(root: &Path, components: &[&str]) -> std::io::Result<std::path::P
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
-        if !fs::symlink_metadata(&path)?.is_dir() {
+        if !platform::real_directory(&fs::symlink_metadata(&path)?) {
             return Err(std::io::Error::other(format!("{} no es una carpeta segura", path.display())));
         }
     }
@@ -295,7 +346,7 @@ mod tests {
     use super::*;
 
     fn f(size: u64, t: i64) -> Kind {
-        Kind::File { size, mtime_s: t, mtime_ns: 0, mode: 0o644 }
+        Kind::File { size, mtime_s: t, mtime_ns: 0, mode: 0o644, digest: None }
     }
     fn snap(items: &[(&str, Kind)]) -> Snapshot {
         items.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
@@ -320,7 +371,7 @@ mod tests {
     #[test]
     fn plan_detects_chmod() {
         let base = snap(&[("a", f(1, 1))]);
-        let mac = snap(&[("a", Kind::File { size: 1, mtime_s: 1, mtime_ns: 0, mode: 0o755 })]);
+        let mac = snap(&[("a", Kind::File { size: 1, mtime_s: 1, mtime_ns: 0, mode: 0o755, digest: None })]);
         let p = plan_return(&base, &mac, &base);
         assert_eq!(p.actions, vec![Action::Write("a".into())]);
     }
@@ -372,7 +423,9 @@ mod tests {
     use crate::engine::progress::{Cancel, Phase};
     use crate::engine::testutil::{env, git_out, init_repo, noop_progress, repo_with_worktree, write, Env};
     use crate::engine::walk::{Excludes, walk};
-    use std::{fs, os::unix::fs::PermissionsExt, sync::atomic::{AtomicBool, Ordering}};
+    use std::{fs, sync::atomic::{AtomicBool, Ordering}};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn lent(files: &[(&str, &str)]) -> (Env, Snapshot) {
         let e = env("p", "r");
@@ -386,6 +439,82 @@ mod tests {
     fn run(e: &Env, base: &Snapshot, pol: ConflictPolicy) -> Result<ReturnOutcome> {
         let bk = e.paths.drive_root.join(".penapp/conflictos/t");
         give_back(&e.paths, base, &Excludes::default(), pol, &bk, &noop_progress(), &Cancel::default())
+    }
+
+    #[test]
+    fn detects_different_bytes_with_same_size_and_timestamp() {
+        let (e, base) = lent(&[(".env", "old")]);
+        let path = e.paths.mac.join(".env");
+        let time = fs::metadata(&path).unwrap().modified().unwrap();
+        write(&e.paths.mac, ".env", "new");
+        fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        assert!(matches!(run(&e, &base, ConflictPolicy::Stop).unwrap(), ReturnOutcome::Done { .. }));
+        assert_eq!(fs::read(e.paths.drive.join(".env")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn old_snapshot_requires_confirmation_when_bytes_diverge() {
+        let (e, mut base) = lent(&[(".env", "old")]);
+        let Kind::File { digest, .. } = base.get_mut(".env").unwrap() else { panic!("faltó .env") };
+        *digest = None;
+        let path = e.paths.mac.join(".env");
+        let time = fs::metadata(&path).unwrap().modified().unwrap();
+        write(&e.paths.mac, ".env", "new");
+        fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        let ReturnOutcome::Conflicts(conflicts) = run(&e, &base, ConflictPolicy::Stop).unwrap() else { panic!("faltó el conflicto") };
+        assert_eq!(conflicts[0].path, ".env");
+        assert_eq!(fs::read(e.paths.drive.join(".env")).unwrap(), b"old");
+        assert_eq!(fs::read(path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn return_rejects_case_alias_with_existing_destination() {
+        let (e, base) = lent(&[("Readme", "original")]);
+        if !e.paths.drive.join("README").is_file() {
+            return; // ni el montaje temporal ni el test fuerzan insensibilidad de nombres
+        }
+        fs::rename(e.paths.mac.join("Readme"), e.paths.mac.join("temporal")).unwrap();
+        fs::rename(e.paths.mac.join("temporal"), e.paths.mac.join("README")).unwrap();
+        write(&e.paths.mac, "README", "local");
+        let err = run(&e, &base, ConflictPolicy::Stop).unwrap_err();
+        assert!(err.to_string().contains("README"), "{err}");
+        assert_eq!(fs::read(e.paths.drive.join("Readme")).unwrap(), b"original");
+        assert_eq!(fs::read(e.paths.mac.join("README")).unwrap(), b"local");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn return_rejects_junction_without_following_it() {
+        let (e, base) = lent(&[("file", "original")]);
+        let outside = e.paths.mac_root.join("outside");
+        write(&outside, "secreto", "conservar");
+        let link = e.paths.mac.join("union");
+        let result = std::process::Command::new("cmd.exe").args(["/D", "/C", "mklink", "/J"])
+            .arg(&link).arg(&outside).output().unwrap();
+        assert!(result.status.success(), "{:?}", result);
+        let err = run(&e, &base, ConflictPolicy::Stop).unwrap_err();
+        assert!(err.to_string().contains("union"), "{err}");
+        assert_eq!(fs::read(outside.join("secreto")).unwrap(), b"conservar");
+        assert_eq!(fs::read(e.paths.mac.join("file")).unwrap(), b"original");
+        assert!(!e.paths.drive.join("union").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_at_same_path_is_not_used() {
+        let (e, base) = lent(&[("file", "old")]);
+        write(&e.paths.mac, "file", "new");
+        let saved = e.paths.drive_root.with_extension("saved");
+        let result = give_back(&e.paths, &base, &Excludes::default(), ConflictPolicy::Stop,
+            &e.paths.drive_root.join("backup"), &|p| {
+                if p.phase == Phase::Scanning {
+                    fs::rename(&e.paths.drive_root, &saved).unwrap();
+                    write(&e.paths.drive, "file", "old");
+                }
+            }, &Cancel::default());
+        assert!(result.is_err());
+        assert_eq!(fs::read(e.paths.drive.join("file")).unwrap(), b"old");
+        assert_eq!(fs::read(e.paths.mac.join("file")).unwrap(), b"new");
     }
 
     #[test]
@@ -413,6 +542,7 @@ mod tests {
         assert_eq!(fs::read_to_string(trash.join("verified")).unwrap(), "obstáculo");
     }
 
+    #[cfg(unix)]
     #[test]
     fn return_refuses_rescue_symlink_outside_mac_root() {
         use std::os::unix::fs::symlink;
@@ -458,6 +588,7 @@ mod tests {
         assert_eq!(fs::read_to_string(e.paths.drive.join("x/y.txt")).unwrap(), "y");
     }
 
+    #[cfg(unix)]
     #[test]
     fn return_updates_read_only_files() {
         let e = env("p", "r");
@@ -487,6 +618,7 @@ mod tests {
         assert!(!e.paths.mac.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn return_interrupted_by_drive_loss_keeps_mac_and_resumes() {
         let names: Vec<String> = (0..50).map(|i| format!("f{i}.txt")).collect();
@@ -632,6 +764,7 @@ mod tests {
         assert_eq!(fs::read_to_string(e.paths.mac.join("target/keep.txt")).unwrap(), "v3 en la ventana");
     }
 
+    #[cfg(unix)]
     #[test]
     fn failed_rollback_moves_full_copy_to_rescue_not_trash() {
         let (e, _base) = lent(&[("a.txt", "a")]);

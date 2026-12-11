@@ -1,21 +1,33 @@
 //! Primitiva de movimiento; no invocar sin registrar primero una transacción recuperable.
-use super::error::{EngineError, IoCtx, Result};
-use std::{ffi::CString, fs, os::{fd::{AsRawFd, FromRawFd}, unix::{ffi::OsStrExt, fs::MetadataExt}}, path::{Path, PathBuf}};
+use super::{anchored::Dir, error::{EngineError, IoCtx, Result}, paths, platform};
+use std::{ffi::OsStr, fs, path::{Path, PathBuf}};
+
+pub fn open_volume(volume: &Path) -> Result<fs::File> {
+    paths::real_ancestors(volume)?;
+    let file = platform::open_dir(volume).at(volume)?;
+    check_mount(&file, volume)?;
+    Ok(file)
+}
 
 /// En producción el descriptor debe apuntar al montaje, no al directorio vacío bajo /Volumes.
 pub fn check_mount(fd: &fs::File, volume: &Path) -> Result<()> {
-    if volume.parent() != Some(Path::new("/Volumes")) { return Ok(()); }
-    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: fd está abierto y stat apunta a memoria válida.
-    if unsafe { libc::fstatfs(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error()).at(volume);
+    if platform::identity(fd).at(volume)? != platform::identity(&platform::open_dir(volume).at(volume)?).at(volume)? {
+        return Err(EngineError::Guard(format!("El volumen cambió: {}", volume.display())));
     }
-    // SAFETY: fstatfs inicializó stat al devolver cero.
-    let stat = unsafe { stat.assume_init() };
-    // SAFETY: f_mntonname es un string NUL-terminated provisto por fstatfs.
-    let mounted = unsafe { std::ffi::CStr::from_ptr(stat.f_mntonname.as_ptr()) };
-    if mounted.to_bytes() != volume.as_os_str().as_bytes() {
-        return Err(EngineError::Invalid("El pendrive ya no está montado.".into()));
+    #[cfg(target_os = "macos")]
+    if volume.parent() == Some(Path::new("/Volumes")) {
+        use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: fd está abierto y stat apunta a memoria válida.
+        if unsafe { libc::fstatfs(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error()).at(volume);
+        }
+        // SAFETY: fstatfs inicializó stat y f_mntonname está terminado en NUL.
+        let stat = unsafe { stat.assume_init() };
+        let mounted = unsafe { std::ffi::CStr::from_ptr(stat.f_mntonname.as_ptr()) };
+        if mounted.to_bytes() != volume.as_os_str().as_bytes() {
+            return Err(EngineError::Invalid("El pendrive ya no está montado.".into()));
+        }
     }
     Ok(())
 }
@@ -23,67 +35,44 @@ pub fn check_mount(fd: &fs::File, volume: &Path) -> Result<()> {
 /// Mueve la raíz completa sin reemplazar el destino. El llamador coordina trabajos,
 /// worktrees y persistencia antes de invocar esta primitiva.
 pub fn move_root(volume: &Path, old: &Path) -> Result<PathBuf> {
+    paths::guard(old, volume)?;
+    let fd = open_volume(volume)?;
+    let old_dir = Dir::open(old)?;
+    move_root_anchored(volume, &fd, old, old_dir)
+}
+
+pub(crate) fn move_root_anchored(volume: &Path, fd: &fs::File, old: &Path, old_dir: Dir) -> Result<PathBuf> {
     let invalid = |msg: &str| EngineError::Guard(msg.to_string());
-    if !volume.is_absolute() || !old.is_absolute()
-        || volume.canonicalize().at(volume)? != volume
-        || old.canonicalize().at(old)? != old
-        || old == volume || !old.starts_with(volume)
-    {
-        return Err(invalid("La raíz anterior debe ser una carpeta real dentro del volumen."));
-    }
+    paths::guard(old, volume)?;
+    if old_dir.path() != old { return Err(invalid("El origen ya no coincide con la carpeta abierta.")); }
     let parent = volume.join("penapp");
     let dest = parent.join("workdir");
     if parent.starts_with(old) || old.starts_with(&dest) {
         return Err(invalid("La raíz anterior se superpone con el nuevo destino."));
     }
-    let volume_meta = fs::metadata(volume).at(volume)?;
-    let old_meta = fs::metadata(old).at(old)?;
-    if !volume_meta.is_dir() || !old_meta.is_dir() || volume_meta.dev() != old_meta.dev() {
+    let mount = Dir::open(volume)?;
+    check_mount(fd, volume)?;
+    if mount.volume()? != old_dir.volume()? {
         return Err(invalid("La raíz anterior debe estar en el mismo volumen."));
     }
-    let vol_fd = fs::File::open(volume).at(volume)?;
-    check_mount(&vol_fd, volume)?;
-    let old_parent = old.parent().ok_or_else(|| invalid("Origen inválido."))?;
-    let old_fd = fs::File::open(old_parent).at(old_parent)?;
-    if vol_fd.metadata().at(volume)?.dev() != volume_meta.dev() || old_fd.metadata().at(old_parent)?.dev() != volume_meta.dev() {
+    let from = Dir::parent(old)?;
+    if mount.volume()? != from.volume()? {
         return Err(invalid("El volumen cambió durante la migración."));
     }
-    // SAFETY: el descriptor ancla la creación al volumen abierto, incluso si se desmonta.
-    if unsafe { libc::mkdirat(vol_fd.as_raw_fd(), c"penapp".as_ptr(), 0o755) } != 0 {
-        let e = std::io::Error::last_os_error();
-        if e.kind() != std::io::ErrorKind::AlreadyExists { return Err(e).at(&parent); }
-    }
-    vol_fd.sync_all().at(volume)?;
-    // SAFETY: openat no sigue enlaces y devuelve un descriptor propio.
-    let raw = unsafe { libc::openat(vol_fd.as_raw_fd(), c"penapp".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW) };
-    if raw < 0 { return Err(std::io::Error::last_os_error()).at(&parent); }
-    // SAFETY: raw proviene de openat y no tiene otro dueño.
-    let parent_fd = unsafe { fs::File::from_raw_fd(raw) };
-    if parent_fd.metadata().at(&parent)?.dev() != volume_meta.dev() {
-        return Err(invalid("La carpeta penapp no es una carpeta real del volumen."));
-    }
-    // SAFETY: parent_fd ancla la creación al volumen abierto.
-    if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), c"vault".as_ptr(), 0o755) } != 0 {
-        let e = std::io::Error::last_os_error();
-        if e.kind() != std::io::ErrorKind::AlreadyExists { return Err(e).at(&parent.join("vault")); }
-    }
-    // SAFETY: se exige un directorio real, sin seguir enlaces.
-    let vault = unsafe { libc::openat(parent_fd.as_raw_fd(), c"vault".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW) };
-    if vault < 0 { return Err(std::io::Error::last_os_error()).at(&parent.join("vault")); }
-    // SAFETY: vault es un descriptor nuevo devuelto por openat.
-    let vault_fd = unsafe { fs::File::from_raw_fd(vault) };
-    if vault_fd.metadata().at(&parent.join("vault"))?.dev() != volume_meta.dev() {
-        return Err(invalid("La carpeta vault está en otro volumen."));
-    }
-    parent_fd.sync_all().at(&parent)?;
-    let from = CString::new(old.file_name().ok_or_else(|| invalid("Origen inválido."))?.as_bytes())
-        .map_err(|_| invalid("Ruta de origen inválida."))?;
-    // SAFETY: los descriptores anclan ambos padres y RENAME_EXCL impide reemplazar el destino.
-    if unsafe { libc::renameatx_np(old_fd.as_raw_fd(), from.as_ptr(), parent_fd.as_raw_fd(), c"workdir".as_ptr(), libc::RENAME_EXCL) } != 0 {
-        return Err(std::io::Error::last_os_error()).at(&dest);
-    }
-    old_fd.sync_all().at(old_parent)?;
-    parent_fd.sync_all().at(&parent)?;
+    let penapp = OsStr::new("penapp");
+    mount.mkdir(penapp, 0o755, true)?;
+    mount.sync()?;
+    let parent = mount.child(penapp)?;
+    let vault = OsStr::new("vault");
+    parent.mkdir(vault, 0o755, true)?;
+    parent.child(vault)?.sync()?;
+    parent.sync()?;
+    check_mount(fd, volume)?;
+    old_dir.check()?;
+    drop(old_dir);
+    from.rename(old.file_name().ok_or_else(|| invalid("Origen inválido."))?, &parent, OsStr::new("workdir"))?;
+    from.sync()?;
+    parent.sync()?;
     Ok(dest)
 }
 
@@ -91,6 +80,7 @@ pub fn move_root(volume: &Path, old: &Path) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -123,6 +113,7 @@ mod tests {
         assert_eq!(fs::read_to_string(volume.join("penapp/workdir/destino")).unwrap(), "b");
     }
 
+    #[cfg(unix)]
     #[test]
     fn refuses_volume_root_and_symlinked_source() {
         let t = tempfile::tempdir().unwrap();

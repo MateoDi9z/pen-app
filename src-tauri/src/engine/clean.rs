@@ -1,5 +1,6 @@
 use super::error::{EngineError, IoCtx, Result};
 use super::paths::{RepoPaths, check_rel, guard};
+use super::platform::{Root, real_directory, remove_leaf};
 use super::progress::Cancel;
 use super::walk::Excludes;
 use std::{fs, io, path::{Path, PathBuf}};
@@ -8,19 +9,30 @@ use std::{fs, io, path::{Path, PathBuf}};
 /// contenido. Cancelable cada 256 entradas; una pasada parcial se completa en la siguiente llamada.
 pub fn remove_tree(path: &Path, root: &Path, cancel: &Cancel) -> Result<()> {
     guard(path, root)?;
+    let identity = Root::open(root)?;
+    remove_tree_checked(path, &identity, cancel)
+}
+
+pub(super) fn remove_tree_checked(path: &Path, identity: &Root<'_>, cancel: &Cancel) -> Result<()> {
+    identity.check()?;
     let md = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e).at(path),
     };
-    if !md.is_dir() {
-        return fs::remove_file(path).at(path);
+    if !real_directory(&md) {
+        return remove_leaf(path, &md).at(path);
+    }
+    if Root::open(path)?.volume() != identity.volume() {
+        return Err(EngineError::Guard(format!("no se borra otro volumen: {}", path.display())));
     }
     cancel.check()?;
     let mut removed = 0u32;
     // (carpeta, ya expandida)
     let mut stack: Vec<(PathBuf, bool)> = vec![(path.to_path_buf(), false)];
     while let Some((dir, expanded)) = stack.pop() {
+        identity.check()?;
+        super::paths::real_ancestors(&dir)?;
         if expanded {
             fs::remove_dir(&dir).at(&dir)?;
         } else {
@@ -28,10 +40,14 @@ pub fn remove_tree(path: &Path, root: &Path, cancel: &Cancel) -> Result<()> {
             for entry in fs::read_dir(&dir).at(&dir)? {
                 let entry = entry.at(&dir)?;
                 let p = entry.path();
-                if entry.file_type().at(&p)?.is_dir() {
+                let md = entry.metadata().at(&p)?;
+                if real_directory(&md) {
+                    if Root::open(&p)?.volume() != identity.volume() {
+                        return Err(EngineError::Guard(format!("no se borra otro volumen: {}", p.display())));
+                    }
                     stack.push((p, false));
                 } else {
-                    fs::remove_file(&p).at(&p)?;
+                    remove_leaf(&p, &md).at(&p)?;
                     removed += 1;
                     if removed.is_multiple_of(256) {
                         cancel.check()?;
@@ -45,31 +61,32 @@ pub fn remove_tree(path: &Path, root: &Path, cancel: &Cancel) -> Result<()> {
 
 /// Borra del pendrive solo las carpetas regenerables listadas (nombre ∈ `ex.dirs`) dentro del repo.
 pub fn clean_regen(p: &RepoPaths, ex: &Excludes, regen_dirs: &[String], cancel: &Cancel) -> Result<()> {
-    if !p.drive.is_dir() {
-        return Err(EngineError::Io {
-            path: p.drive.clone(),
-            source: io::Error::from(io::ErrorKind::NotFound),
-        });
-    }
+    let drive = Root::open(&p.drive_root)?;
+    let repo = Root::open(&p.drive)?;
+    if drive.volume() != repo.volume() { return Err(EngineError::Guard("el repo está en otro volumen".into())); }
     for rel in regen_dirs {
         check_rel(rel)?;
         let name_ok = Path::new(rel).file_name().and_then(|n| n.to_str()).is_some_and(|n| ex.dirs.iter().any(|d| d == n));
         if rel == "." || !name_ok {
             return Err(EngineError::Guard(format!("no es una carpeta regenerable: {rel:?}")));
         }
-        remove_tree(&p.drive.join(rel), &p.drive, cancel)?;
+        drive.check()?;
+        let path = p.drive.join(rel);
+        guard(&path, &p.drive)?;
+        remove_tree_checked(&path, &repo, cancel)?;
     }
     Ok(())
 }
 
 /// Vacía `dir` (que se queda); lo que no existe se saltea.
 pub fn purge_dir_contents(dir: &Path, root: &Path) -> Result<()> {
+    guard(dir, root)?;
+    super::paths::real_ancestors(dir)?;
     let rd = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e).at(dir),
     };
-    guard(dir, root)?;
     for entry in rd {
         remove_tree(&entry.at(dir)?.path(), dir, &Cancel::default())?;
     }
@@ -79,8 +96,21 @@ pub fn purge_dir_contents(dir: &Path, root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn removal_rejects_symlinked_ancestor() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("outside/tree")).unwrap();
+        fs::write(root.join("outside/tree/file"), "conservar").unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), root.join("link")).unwrap();
+        assert!(remove_tree(&root.join("link/tree"), &root, &Cancel::default()).is_err());
+        assert_eq!(fs::read(root.join("outside/tree/file")).unwrap(), b"conservar");
+    }
     use crate::engine::testutil::{env, write};
-    use std::{fs, os::unix::fs::symlink};
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
 
     fn names(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }
 
@@ -127,6 +157,7 @@ mod tests {
         let r = clean_regen(&e.paths, &Excludes::default(), &names(&["node_modules"]), &Cancel::default());
         assert!(matches!(r, Err(EngineError::Io { .. })));
     }
+    #[cfg(unix)]
     #[test] fn remove_tree_does_not_follow_symlinks() {
         let e = fixture();
         let d = &e.paths.drive;
@@ -137,6 +168,7 @@ mod tests {
         assert!(!d.join("node_modules").exists());
         assert!(out.join("keep").exists());
     }
+    #[cfg(unix)]
     #[test] fn remove_tree_removes_symlink_root_and_many_files() {
         let e = fixture();
         let d = &e.paths.drive;

@@ -1,8 +1,9 @@
-use super::copy::{copy_all, remove_path};
+use super::copy::{copy_checked, probe, remove_path, set_dir_mode};
 use super::error::{EngineError, IoCtx, Result};
 use super::git::{linked_worktrees, outside_worktrees, relink_warning, repair_worktrees};
 use super::fsutil::{MARGIN, free_bytes, unique_name};
-use super::paths::RepoPaths;
+use super::paths::{RepoPaths, guard, real_ancestors};
+use super::platform::{self, Root};
 use super::progress::{Cancel, Phase, Progress, ProgressFn};
 use super::snapshot::{Snapshot, diff_paths, total_bytes};
 use super::walk::{Excludes, walk};
@@ -25,26 +26,44 @@ fn exists(p: &Path) -> bool {
 /// Copia el repo del pendrive a la Mac sin dependencias regenerables; `p.mac` aparece solo completo.
 /// No escribe nada bajo el pendrive.
 pub fn bring(p: &RepoPaths, ex: &Excludes, progress: ProgressFn, cancel: &Cancel) -> Result<BringOutput> {
+    guard(&p.drive, &p.drive_root)?;
+    guard(&p.mac, &p.mac_root)?;
+    let drive = Root::open(&p.drive_root)?;
+    let source = Root::open(&p.drive)?;
+    let local = Root::open(&p.mac_root)?;
+    if drive.volume() != source.volume() {
+        return Err(EngineError::Guard("el repo está en otro volumen".into()));
+    }
+    let check = || { drive.check()?; source.check()?; local.check() };
     if exists(&p.mac) {
         return Err(EngineError::DestinationExists(p.mac.clone()));
     }
     emit(progress, Phase::Scanning, 0, 0);
+    check()?;
     let scan = walk(&p.drive, ex, cancel)?;
     let mut snap = scan.snapshot;
     let incoming = p.mac_root.join(".penapp/incoming");
+    real_ancestors(&incoming)?;
     fs::create_dir_all(&incoming).at(&incoming)?;
+    let incoming_root = Root::open(&incoming)?;
+    if incoming_root.volume() != local.volume() {
+        return Err(EngineError::Guard("la carpeta temporal está en otro volumen".into()));
+    }
+    let check = || { check()?; incoming_root.check() };
+    let mode = platform::mode(&fs::symlink_metadata(&p.drive).at(&p.drive)?);
+    probe(&incoming, &p.mac, &snap, &Snapshot::new(), mode, &check)?;
     let needed = total_bytes(&snap);
     let free = free_bytes(&incoming)?;
     if needed.saturating_add(MARGIN) > free {
         return Err(EngineError::NoSpace { needed, free });
     }
     let staging = incoming.join(unique_name());
-    let res = stage_and_publish(p, ex, progress, cancel, &mut snap, &staging);
-    if res.is_err() {
+    let res = stage_and_publish(p, ex, progress, cancel, &mut snap, &staging, mode, &check);
+    if res.is_err() && local.check().is_ok() && incoming_root.check().is_ok() {
         let _ = remove_path(&staging, &p.mac_root); // best effort: se devuelve el error original
     }
     res?;
-    let files = snap.values().filter(|k| !matches!(k, super::snapshot::Kind::Dir)).count() as u64;
+    let files = snap.values().filter(|k| k.dir_mode().is_none()).count() as u64;
     emit(progress, Phase::Finishing, files, needed);
     // El repo ya está en su lugar: un fallo acá es un aviso, no un error.
     let mut warnings = Vec::new();
@@ -71,6 +90,7 @@ pub fn bring(p: &RepoPaths, ex: &Excludes, progress: ProgressFn, cancel: &Cancel
     Ok(BringOutput { snapshot: snap, regen_dirs: scan.regen_dirs, warnings })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stage_and_publish(
     p: &RepoPaths,
     ex: &Excludes,
@@ -78,24 +98,34 @@ fn stage_and_publish(
     cancel: &Cancel,
     snap: &mut Snapshot,
     staging: &Path,
+    mode: u32,
+    check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<()> {
-    fs::create_dir_all(staging).at(staging)?;
+    check()?;
+    fs::create_dir(staging).at(staging)?;
     let keys: Vec<String> = snap.keys().cloned().collect();
-    copy_all(&p.drive, staging, snap, &keys, false, progress, cancel)?;
+    let staged = Root::open(staging)?;
+    copy_checked(&p.drive, staging, snap, &keys, true, progress, cancel, &|| { check()?; staged.check() })?;
+    set_dir_mode(staging, mode, true)?;
     emit(progress, Phase::Verifying, 0, 0);
+    check()?;
     let got = walk(staging, ex, cancel)?.snapshot;
     let diff = diff_paths(snap, &got);
     if !diff.is_empty() {
         return Err(EngineError::VerifyFailed(diff));
     }
     cancel.check()?;
+    check()?;
     if exists(&p.mac) {
         return Err(EngineError::DestinationExists(p.mac.clone()));
     }
     if let Some(parent) = p.mac.parent() {
+        real_ancestors(parent)?;
         fs::create_dir_all(parent).at(parent)?;
     }
-    fs::rename(staging, &p.mac).at(&p.mac)
+    check()?;
+    drop(staged); // Windows bloquea cambios de nombre mientras el directorio está abierto.
+    platform::publish(staging, &p.mac)
 }
 
 #[cfg(test)]

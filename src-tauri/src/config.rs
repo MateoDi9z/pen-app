@@ -7,6 +7,23 @@ pub struct Drive {
     pub id: String,
     pub name: String,
     pub root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
+}
+
+impl Drive {
+    pub fn verify_volume(&self) -> Result<()> {
+        if let Some(expected) = &self.volume_id
+            && !crate::drive::matches_volume(&self.root, expected) {
+            return Err(EngineError::Guard(format!("Conectá el volumen configurado para {}.", self.root.display())));
+        }
+        Ok(())
+    }
+
+    pub fn status(&self) -> crate::drive::DriveStatus {
+        if self.verify_volume().is_err() { return crate::drive::DriveStatus::Disconnected; }
+        crate::drive::drive_status(&self.root)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -67,13 +84,14 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_default();
         Config {
             mac_root: home.join("Projects"),
             drives: vec![Drive {
                 id: "main".into(),
                 name: "MiPendrive".into(),
-                root: "/Volumes/MiPendrive/proyectos".into(),
+                root: if cfg!(target_os = "macos") { "/Volumes/MiPendrive/proyectos".into() } else { PathBuf::new() },
+                volume_id: None,
             }],
             excludes: Excludes::default(),
             projects: vec![],
@@ -110,6 +128,7 @@ impl Config {
             .iter()
             .find(|d| d.id == p.drive_id)
             .ok_or_else(|| EngineError::Invalid(format!("No existe el disco {}", p.drive_id)))?;
+        if d.root.is_dir() { d.verify_volume()?; }
         RepoPaths::new(&self.mac_root, &d.root, &p.dir, repo_path)
     }
 }
@@ -141,11 +160,21 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    #[test]
+    fn un_disco_distinto_en_la_misma_ruta_no_esta_conectado() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Config::default();
+        c.drives[0].root = tmp.path().to_path_buf();
+        c.drives[0].volume_id = Some("otro-volumen".into());
+        assert!(c.drives[0].verify_volume().is_err());
+        assert_eq!(c.drives[0].status(), crate::drive::DriveStatus::Disconnected);
+    }
+
     #[test] fn config_defaults_and_roundtrip() {
         let t = tempfile::tempdir().unwrap();
         let c = Config::default();
         assert!(c.mac_root.ends_with("Projects"));
-        assert_eq!(c.drives[0].root, Path::new("/Volumes/MiPendrive/proyectos"));
+        assert_eq!(c.drives[0].root, Path::new(if cfg!(target_os = "macos") { "/Volumes/MiPendrive/proyectos" } else { "" }));
         c.save(t.path()).unwrap();
         assert_eq!(Config::load(t.path()).unwrap(), c);
     }

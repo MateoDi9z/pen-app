@@ -137,7 +137,7 @@ pub fn reconcile(cfg: &Config, st: &mut State, data_dir: &Path, purge_staging: b
             keep.extend(project.repos.iter().map(|r| repo_key(&project.id, &r.path)));
             continue;
         }
-        let drive_connected = cfg.drives.iter().find(|d| d.id == project.drive_id).is_some_and(|d| d.root.is_dir());
+        let drive_connected = cfg.drives.iter().find(|d| d.id == project.drive_id).is_some_and(|d| d.root.is_dir() && d.verify_volume().is_ok());
         for repo in &project.repos {
             let key = repo_key(&project.id, &repo.path);
             keep.insert(key.clone());
@@ -195,7 +195,7 @@ pub fn reconcile(cfg: &Config, st: &mut State, data_dir: &Path, purge_staging: b
             }
         }
     }
-    if purge_staging && !cfg.drives.is_empty() && cfg.drives.iter().all(|d| d.root.is_dir()) {
+    if purge_staging && !cfg.drives.is_empty() && cfg.drives.iter().all(|d| d.root.is_dir() && d.verify_volume().is_ok()) {
         let staging = cfg.mac_root.join(".penapp");
         for sub in ["incoming", "trash/verified"] {
             if let Err(e) = purge_dir_contents(&staging.join(sub), &cfg.mac_root) {
@@ -263,7 +263,7 @@ mod tests {
     }
 
     fn snap(n: u64) -> Snapshot {
-        Snapshot::from([("a".to_string(), Kind::File { size: n, mtime_s: 1, mtime_ns: 0, mode: 0o644 })])
+        Snapshot::from([("a".to_string(), Kind::File { size: n, mtime_s: 1, mtime_ns: 0, mode: 0o644, digest: None })])
     }
     #[test] fn snapshot_store_roundtrip_with_nested_repo_path() {
         let t = tempfile::tempdir().unwrap();
@@ -291,7 +291,7 @@ mod tests {
         fs::create_dir_all(&mac).unwrap(); fs::create_dir_all(&drive).unwrap(); fs::create_dir_all(&data).unwrap();
         let cfg = Config {
             mac_root: mac.clone(),
-            drives: vec![Drive { id: "main".into(), name: "D".into(), root: drive.clone() }],
+            drives: vec![Drive { id: "main".into(), name: "D".into(), root: drive.clone(), volume_id: None }],
             excludes: Default::default(), theme: Default::default(), archived: Default::default(),
             projects: vec![Project { id: "p".into(), name: "P".into(), logo: None, drive_id: "main".into(), dir: "P".into(),
                 repos: vec![Repo { path: "r".into(), name: None, steps: vec![], steps_in_worktrees: false }] }],

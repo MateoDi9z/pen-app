@@ -1,6 +1,7 @@
 use super::error::{EngineError, IoCtx, Result};
 use super::fsutil::write_atomic;
-use super::paths::{check_rel, guard};
+use super::paths::{check_key, guard};
+use super::platform;
 use super::snapshot::{Kind, Snapshot};
 use std::{collections::HashSet, fs, path::{Path, PathBuf}, process::Command};
 
@@ -16,6 +17,9 @@ pub fn branch<'a>(repo: &Path, shell_path: impl FnOnce() -> &'a str) -> Result<O
             return Ok(None);
         }
         Err(e) => return Err(e).at(&repo.join(".git")),
+        Ok(md) if platform::reparse(&md) => {
+            return Err(EngineError::Guard(format!("entrada Git no soportada: {}", repo.join(".git").display())));
+        }
         Ok(_) => {}
     }
     let shell_path = shell_path();
@@ -47,6 +51,7 @@ pub fn tracked_under(git_root: &Path, rel_dirs: &[String]) -> Result<HashSet<Str
         .arg(git_root)
         .args(["ls-files", "-z", "--"])
         .args(rel_dirs)
+        .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_INDEX_FILE")
         .output()
         .at(git_root)?;
     if !out.status.success() {
@@ -69,18 +74,38 @@ pub fn linked_worktrees(repo: &Path, snap: &Snapshot) -> Result<Vec<String>> {
         if !matches!(kind, Kind::File { .. }) {
             continue;
         }
+        check_key(key)?;
         let path = repo.join(key);
-        let text = fs::read_to_string(&path).at(&path)?;
-        let linked = text
-            .lines()
-            .find_map(|l| l.strip_prefix("gitdir:"))
-            .is_some_and(|v| v.contains("/.git/worktrees/"));
-        if linked {
+        guard(&path, repo)?;
+        let text = read_link_file(&path)?;
+        if is_linked_worktree(&text) {
             out.push(dir.to_string());
         }
     }
     out.sort();
     Ok(out)
+}
+
+fn normalized_git_path(s: &str) -> String {
+    let s = s.replace('\\', "/");
+    if let Some(unc) = s.strip_prefix("//?/UNC/") { format!("//{unc}") }
+    else if let Some(drive) = s.strip_prefix("//?/") { drive.to_string() }
+    else { s }
+}
+
+fn gitdir(text: &str) -> Option<String> {
+    text.lines().find_map(|l| l.strip_prefix("gitdir:")).map(|p| normalized_git_path(p.trim()))
+}
+
+pub(super) fn is_linked_worktree(text: &str) -> bool {
+    gitdir(text).is_some_and(|p| p.contains("/.git/worktrees/"))
+}
+
+fn read_link_file(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    platform::open_file(path).at(path)?.read_to_string(&mut text).at(path)?;
+    Ok(text)
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -117,6 +142,7 @@ pub fn remove_worktree(repo: &Path, root: &Path, path: &str) -> Result<()> {
         .ok_or_else(|| EngineError::Invalid(format!("{path} no es un worktree de {}.", repo.display())))?;
     if !wt.missing {
         guard(Path::new(path), root)?;
+        super::paths::real_ancestors(Path::new(path))?;
     }
     let out = Command::new("git").arg("-C").arg(repo).args(["worktree", "remove", "--force", path]).output().at(repo)?;
     if !out.status.success() {
@@ -138,7 +164,7 @@ pub fn repair_worktrees(repo: &Path, worktrees: &[String]) -> Result<()> {
 
 /// Como `repair_worktrees`, pero `check` corre antes de cada escritura (ej. que el volumen siga montado).
 pub fn repair_worktrees_with(repo: &Path, worktrees: &[String], check: &dyn Fn() -> Result<()>) -> Result<()> {
-    if worktrees.is_empty() || !repo.join(".git").is_dir() {
+    if worktrees.is_empty() || !fs::symlink_metadata(repo.join(".git")).is_ok_and(|m| platform::real_directory(&m)) {
         return Ok(());
     }
     let errs: Vec<String> =
@@ -153,44 +179,46 @@ pub fn relink_warning(repo: &Path, err: &EngineError, fix: &str) -> String {
 }
 
 fn repair_one(repo: &Path, wt: &str, check: &dyn Fn() -> Result<()>) -> Result<()> {
-    check_rel(wt)?;
+    check_key(wt)?;
     let link = repo.join(wt).join(".git");
     guard(&link, repo)?;
-    let text = fs::read_to_string(&link).at(&link)?;
-    let gitdir = text.lines().find_map(|l| l.strip_prefix("gitdir:")).map(str::trim).unwrap_or_default();
-    if !gitdir.starts_with('/') {
+    let text = read_link_file(&link)?;
+    let gitdir = gitdir(&text).unwrap_or_default();
+    if !gitdir.starts_with('/') && gitdir.as_bytes().get(1..3) != Some(b":/") {
         return Ok(()); // relativo: sobrevive a la movida
     }
-    let id = Path::new(gitdir).file_name().ok_or_else(|| EngineError::Invalid(format!("enlace raro: {gitdir}")))?;
+    let id = gitdir.rsplit_once("/.git/worktrees/").map(|(_, id)| id)
+        .ok_or_else(|| EngineError::Invalid(format!("enlace raro: {gitdir}")))?;
+    check_key(id)?;
+    if id.contains('/') { return Err(EngineError::Guard(format!("registro de worktree inválido: {gitdir}"))); }
     let admin = repo.join(".git/worktrees").join(id);
     let back = admin.join("gitdir");
     guard(&back, repo)?;
-    if !admin.is_dir() {
+    if !fs::symlink_metadata(&admin).is_ok_and(|m| platform::real_directory(&m)) {
         return Err(EngineError::Invalid(format!("no existe {}", admin.display())));
     }
     // El registro tiene que ser de este worktree (no de otro con el mismo nombre, ej. de un repo anidado).
-    match fs::read_to_string(&back) {
-        Ok(old) if !old.trim_end().ends_with(&format!("/{wt}/.git")) => {
+    if fs::symlink_metadata(&back).is_ok() {
+        let old = read_link_file(&back)?;
+        if !normalized_git_path(old.trim_end()).ends_with(&format!("/{wt}/.git")) {
             return Err(EngineError::Invalid(format!("{} es de otro worktree: {}", admin.display(), old.trim_end())));
         }
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).at(&back),
-        _ => {}
     }
     check()?;
-    write_atomic(&link, format!("gitdir: {}\n", admin.display()).as_bytes())?;
+    write_atomic(&link, format!("gitdir: {}\n", normalized_git_path(&admin.to_string_lossy())).as_bytes())?;
     check()?;
-    write_atomic(&back, format!("{}\n", link.display()).as_bytes())
+    write_atomic(&back, format!("{}\n", normalized_git_path(&link.to_string_lossy())).as_bytes())
 }
 
 /// Worktrees registrados que viven fuera del repo (no se mueven con él).
 pub fn outside_worktrees(repo: &Path) -> Result<Vec<PathBuf>> {
-    if !repo.join(".git").is_dir() {
+    if !fs::symlink_metadata(repo.join(".git")).is_ok_and(|m| platform::real_directory(&m)) {
         return Ok(vec![]);
     }
     let out = Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["worktree", "list", "--porcelain"])
+        .args(["worktree", "list", "--porcelain", "-z"])
         .output()
         .at(repo)?;
     if !out.status.success() {
@@ -198,10 +226,10 @@ pub fn outside_worktrees(repo: &Path) -> Result<Vec<PathBuf>> {
     }
     let real = fs::canonicalize(repo).at(repo)?;
     Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
+        .split('\0')
         .filter_map(|l| l.strip_prefix("worktree "))
         .map(PathBuf::from)
-        .filter(|p| !p.starts_with(&real))
+        .filter(|p| !p.canonicalize().unwrap_or_else(|_| p.clone()).starts_with(&real))
         .collect())
 }
 
@@ -273,7 +301,7 @@ mod tests {
         let root = tmp.path();
         write(root, ".worktrees/wt/.git", "gitdir: /x/.git/worktrees/wt\n");
         write(root, "libs/sub/.git", "gitdir: ../../.git/modules/sub\n");
-        let file = Kind::File { size: 1, mtime_s: 0, mtime_ns: 0, mode: 0o644 };
+        let file = Kind::File { size: 1, mtime_s: 0, mtime_ns: 0, mode: 0o644, digest: None };
         let snap: Snapshot = [
             (".git".to_string(), Kind::Dir),
             (".worktrees/wt/.git".to_string(), file.clone()),

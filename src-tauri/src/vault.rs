@@ -4,7 +4,9 @@ use std::{fs, io, path::{Path, PathBuf}};
 
 /// `(workdir, vault)` del disco si tiene el layout `penapp/workdir` y está presente.
 pub fn layout(cfg: &Config, drive_id: &str) -> Option<(PathBuf, PathBuf)> {
-    let root = &cfg.drives.iter().find(|d| d.id == drive_id)?.root;
+    let disk = cfg.drives.iter().find(|d| d.id == drive_id)?;
+    disk.verify_volume().ok()?;
+    let root = &disk.root;
     let volume = root.parent()?.parent()?;
     (*root == volume.join("penapp/workdir") && root.is_dir()).then(|| (root.clone(), volume.join("penapp/vault")))
 }
@@ -54,11 +56,14 @@ pub fn purge_verified(cfg: &Config) -> Vec<String> {
         let verified = vault.join(".penapp-verified");
         if !fs::symlink_metadata(&verified).is_ok_and(|m| m.is_dir()) { continue; }
         let volume = vault.parent().and_then(Path::parent).unwrap_or(&vault);
-        let mounted = fs::File::open(volume).map_err(|e| e.to_string())
-            .and_then(|fd| engine::migration::check_mount(&fd, volume).map_err(|e| e.to_string()));
-        if let Err(e) = mounted {
-            warns.push(format!("No purgué {}: {e}", verified.display()));
-        } else if let Err(e) = engine::purge_dir_contents(&verified, &vault) {
+        let _mounted = match engine::migration::open_volume(volume) {
+            Ok(fd) => fd,
+            Err(e) => {
+                warns.push(format!("No purgué {}: {e}", verified.display()));
+                continue;
+            }
+        };
+        if let Err(e) = engine::purge_dir_contents(&verified, &vault) {
             warns.push(format!("No pude liberar el espacio de {}: {e}", verified.display()));
         }
     }
@@ -72,7 +77,7 @@ mod tests {
 
     fn cfg(root: &Path) -> Config {
         Config {
-            drives: vec![Drive { id: "main".into(), name: "d".into(), root: root.join("penapp/workdir") }],
+            drives: vec![Drive { id: "main".into(), name: "d".into(), root: root.join("penapp/workdir"), volume_id: None }],
             projects: vec![Project { id: "p".into(), name: "P".into(), logo: None, drive_id: "main".into(), dir: "P".into(), repos: vec![] }],
             ..Config::default()
         }

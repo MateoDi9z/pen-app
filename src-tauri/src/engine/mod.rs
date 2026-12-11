@@ -7,6 +7,8 @@ pub mod git;
 pub mod migration;
 pub mod give_back;
 pub mod paths;
+pub(crate) mod platform;
+pub(crate) mod anchored;
 pub mod progress;
 pub mod snapshot;
 pub mod walk;

@@ -1,11 +1,10 @@
 //! Motor de Vault; las operaciones transaccionales requieren coordinación exclusiva del llamador.
-use super::{error::{EngineError, IoCtx, Result}, fsutil};
+use super::{anchored::Dir, error::{EngineError, IoCtx, Result}, fsutil, paths, platform};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::{CString, OsStr},
-    fs::{self, File, OpenOptions},
+    ffi::OsStr,
+    fs::{self, File},
     io::{self, Read},
-    os::{fd::{AsRawFd, FromRawFd}, unix::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}}},
     path::{Component, Path, PathBuf},
     process::Command,
 };
@@ -22,10 +21,23 @@ fn invalid(message: impl Into<String>) -> EngineError { EngineError::Invalid(mes
 fn zip_err(e: zip::result::ZipError) -> EngineError { invalid(format!("ZIP inválido: {e}")) }
 
 fn real_dir(path: &Path) -> Result<()> {
-    if !path.is_absolute() || path.canonicalize().at(path)? != path || !fs::metadata(path).at(path)?.is_dir() {
+    paths::real_ancestors(path)?;
+    if !path.is_absolute() || !platform::real_directory(&fs::symlink_metadata(path).at(path)?) {
         return Err(invalid(format!("No es una carpeta real: {}", path.display())));
     }
     Ok(())
+}
+
+fn portable_rel(root: &Path, path: &Path) -> Result<String> {
+    path.strip_prefix(root).map_err(|_| invalid("Ruta fuera del proyecto."))?
+        .components().map(|p| match p {
+            Component::Normal(part) => part.to_str().ok_or_else(|| invalid(format!("Ruta no UTF-8: {}", path.display()))),
+            _ => Err(invalid(format!("Ruta inválida: {}", path.display()))),
+        }).collect::<Result<Vec<_>>>().map(|parts| parts.join("/"))
+}
+
+fn real_entry(entry: &fs::DirEntry) -> io::Result<bool> {
+    entry.metadata().map(|m| platform::real_directory(&m))
 }
 
 fn scan_excluding(root: &Path, excluded: &BTreeSet<String>) -> Result<BTreeMap<String, Entry>> {
@@ -33,14 +45,17 @@ fn scan_excluding(root: &Path, excluded: &BTreeSet<String>) -> Result<BTreeMap<S
         for entry in fs::read_dir(dir).at(dir)? {
             let entry = entry.at(dir)?;
             let path = entry.path();
-            let name = path.strip_prefix(root).map_err(|_| invalid("Ruta fuera del proyecto."))?
-                .to_str().ok_or_else(|| invalid("El proyecto contiene una ruta que no es UTF-8."))?.to_string();
+            let name = portable_rel(root, &path)?;
             if excluded.contains(&name) { continue; }
+            paths::check_key(&name)?;
             let meta = fs::symlink_metadata(&path).at(&path)?;
-            let mode = meta.mode() & 0o7777;
-            let value = if meta.file_type().is_symlink() {
+            platform::check_access(&path)?;
+            let mode = platform::mode(&meta);
+            let value = if meta.file_type().is_symlink() && !cfg!(windows) {
                 let target = fs::read_link(&path).at(&path)?;
                 Entry::Link(target.to_str().ok_or_else(|| invalid("Un enlace tiene un destino que no es UTF-8."))?.to_string())
+            } else if platform::reparse(&meta) {
+                return Err(invalid(format!("Enlace o unión no soportado: {}", path.display())));
             } else if meta.is_dir() {
                 Entry::Dir(mode)
             } else if meta.is_file() {
@@ -55,6 +70,7 @@ fn scan_excluding(root: &Path, excluded: &BTreeSet<String>) -> Result<BTreeMap<S
         Ok(())
     }
     real_dir(root)?;
+    platform::check_access(root)?;
     let mut out = BTreeMap::new();
     visit(root, root, excluded, &mut out)?;
     Ok(out)
@@ -64,7 +80,7 @@ fn contains_git(dir: &Path) -> io::Result<bool> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if entry.file_name() == ".git" { return Ok(true); }
-        if entry.file_type()?.is_dir() && contains_git(&entry.path())? { return Ok(true); }
+        if real_entry(&entry)? && contains_git(&entry.path())? { return Ok(true); }
     }
     Ok(false)
 }
@@ -77,21 +93,19 @@ fn safe_exclusions(root: &Path, ex: &super::Excludes) -> Result<BTreeSet<String>
         for entry in fs::read_dir(dir).at(dir)? {
             let entry = entry.at(dir)?;
             let path = entry.path();
-            if !entry.file_type().at(&path)?.is_dir() { continue; }
+            if !real_entry(&entry).at(&path)? { continue; }
             let is_git = entry.file_name() == ".git";
             if !in_git && !is_git && ex.dirs.iter().any(|n| OsStr::new(n) == entry.file_name()) {
                 let safe = if let Some(repo) = git {
                     if matches!(contains_git(&path), Ok(false)) {
-                        match path.strip_prefix(repo).ok().and_then(Path::to_str) {
-                            Some(rel) => super::git::tracked_under(repo, &[rel.to_string()]).is_ok_and(|set| set.is_empty()),
-                            None => false,
+                        match portable_rel(repo, &path) {
+                            Ok(rel) => super::git::tracked_under(repo, &[rel]).is_ok_and(|set| set.is_empty()),
+                            Err(_) => false,
                         }
                     } else { false }
                 } else { false };
                 if safe {
-                    let rel = path.strip_prefix(root).map_err(|_| invalid("Ruta fuera del proyecto."))?
-                        .to_str().ok_or_else(|| invalid("El proyecto contiene una ruta que no es UTF-8."))?;
-                    out.insert(rel.to_string());
+                    out.insert(portable_rel(root, &path)?);
                     continue;
                 }
             }
@@ -108,7 +122,7 @@ fn safe_exclusions(root: &Path, ex: &super::Excludes) -> Result<BTreeSet<String>
 fn check_omitted(root: &Path, omitted: &BTreeSet<String>) -> Result<()> {
     for name in omitted {
         let path = root.join(name);
-        if path.canonicalize().at(&path)? != path || !fs::symlink_metadata(&path).at(&path)?.is_dir()
+        if real_dir(&path).is_err()
             || contains_git(&path).at(&path)?
         {
             return Err(invalid(format!("La carpeta excluida cambió o contiene Git: {}", path.display())));
@@ -121,24 +135,24 @@ fn guard_worktrees(root: &Path) -> Result<()> {
     fn visit(root: &Path, dir: &Path) -> Result<()> {
         let git = dir.join(".git");
         match fs::symlink_metadata(&git) {
-            Ok(m) if m.is_dir() => {
+            Ok(m) if platform::real_directory(&m) => {
                 let output = Command::new("git").arg("-C").arg(dir).args(["worktree", "list", "--porcelain", "-z"]).output().at(dir)?;
                 if !output.status.success() { return Err(EngineError::Git(String::from_utf8_lossy(&output.stderr).into_owned())); }
                 for path in output.stdout.split(|b| *b == 0).filter_map(|line| line.strip_prefix(b"worktree ")) {
-                    let wt = Path::new(OsStr::from_bytes(path));
+                    let wt = Path::new(std::str::from_utf8(path).map_err(|_| invalid("Ruta de worktree no es UTF-8."))?);
                     let real = wt.canonicalize().at(wt)?;
-                    if !real.starts_with(root) {
+                    if !real.starts_with(root.canonicalize().at(root)?) {
                         return Err(invalid(format!("El worktree {} está fuera del proyecto.", wt.display())));
                     }
                 }
             }
-            Ok(m) if m.is_file() => {
+            Ok(m) if m.is_file() && !platform::reparse(&m) => {
                 let text = fs::read_to_string(&git).at(&git)?;
                 let target = text.lines().find_map(|l| l.strip_prefix("gitdir:"))
                     .ok_or_else(|| invalid(format!("Enlace Git inválido: {}", git.display())))?.trim();
                 let path = Path::new(target);
                 let resolved = if path.is_absolute() { path.to_path_buf() } else { dir.join(path) };
-                if !resolved.canonicalize().at(&resolved)?.starts_with(root) {
+                if !resolved.canonicalize().at(&resolved)?.starts_with(root.canonicalize().at(root)?) {
                     return Err(invalid(format!("El enlace Git {} apunta fuera del proyecto.", git.display())));
                 }
             }
@@ -148,7 +162,7 @@ fn guard_worktrees(root: &Path) -> Result<()> {
         }
         for entry in fs::read_dir(dir).at(dir)? {
             let entry = entry.at(dir)?;
-            if entry.file_name() != ".git" && entry.file_type().at(&entry.path())?.is_dir() {
+            if entry.file_name() != ".git" && real_entry(&entry).at(&entry.path())? {
                 visit(root, &entry.path())?;
             }
         }
@@ -176,45 +190,28 @@ fn no_pending_retire(archive: &Path) -> Result<()> {
     Ok(())
 }
 
-fn parent_fd(path: &Path) -> Result<File> {
-    let parent = path.parent().ok_or_else(|| invalid("Ruta sin carpeta padre."))?;
-    real_dir(parent)?;
-    File::open(parent).at(parent)
-}
-
 pub fn staging_dirs(vault: &Path) -> Result<(PathBuf, PathBuf)> {
-    real_dir(vault)?;
-    let root = File::open(vault).at(vault)?;
-    let dev = root.metadata().at(vault)?.dev();
+    let root = Dir::open(vault)?;
     for name in [".penapp-pending", ".penapp-verified"] {
-        let c = c_name(OsStr::new(name))?;
-        // SAFETY: el descriptor ancla la creación al vault; nunca se reemplaza una entrada.
-        if unsafe { libc::mkdirat(root.as_raw_fd(), c.as_ptr(), 0o700) } != 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() != io::ErrorKind::AlreadyExists { return Err(e).at(&vault.join(name)); }
-        }
-        let child = open_dir_at(&root, OsStr::new(name), &vault.join(name))?;
-        if child.metadata().at(&vault.join(name))?.dev() != dev {
-            return Err(invalid("El staging de Vault está en otro volumen."));
-        }
-        child.sync_all().at(&vault.join(name))?;
+        let name = OsStr::new(name);
+        root.mkdir(name, 0o700, true)?;
+        root.child(name)?.sync()?;
     }
-    root.sync_all().at(vault)?;
+    root.sync()?;
     Ok((vault.join(".penapp-pending"), vault.join(".penapp-verified")))
 }
 
-fn rename_exclusive(from: &File, source: &Path, to: &File, dest: &Path) -> Result<()> {
-    let src = c_name(source.file_name().ok_or_else(|| invalid("Origen inválido."))?)?;
-    let dst = c_name(dest.file_name().ok_or_else(|| invalid("Destino inválido."))?)?;
-    // SAFETY: nombres de un solo componente y descriptores abiertos; EXCL impide reemplazos.
-    if unsafe { libc::renameatx_np(from.as_raw_fd(), src.as_ptr(), to.as_raw_fd(), dst.as_ptr(), libc::RENAME_EXCL) } != 0 {
-        return Err(io::Error::last_os_error()).at(dest);
-    }
-    from.sync_all().at(source.parent().ok_or_else(|| invalid("Origen inválido."))?)?;
-    to.sync_all().at(dest.parent().ok_or_else(|| invalid("Destino inválido."))?)
+fn file_name(path: &Path) -> Result<&OsStr> {
+    path.file_name().ok_or_else(|| invalid(format!("Ruta sin nombre: {}", path.display())))
 }
 
-struct ArchiveDirs { src: File, stage: File, done: File }
+fn rename_exclusive(from: &Dir, source: &Path, to: &Dir, dest: &Path) -> Result<()> {
+    from.rename(file_name(source)?, to, file_name(dest)?)?;
+    from.sync()?;
+    to.sync()
+}
+
+struct ArchiveDirs { src: Dir, stage: Dir, done: Dir }
 
 fn complete_archive(project: &Path, archive: &Path, pending: &Path, verified: &Path, omitted: &BTreeSet<String>, dirs: &ArchiveDirs, check: &dyn Fn(&Path) -> Result<()>) -> Result<()> {
     let operation = (|| {
@@ -245,11 +242,11 @@ pub fn archive_project(project: &Path, archive: &Path, pending: &Path, verified:
 /// Como `archive_project`, con una comprobación de actividad después de verificar el árbol movido.
 pub fn archive_project_checked(project: &Path, archive: &Path, pending: &Path, verified: &Path, excludes: &super::Excludes, check: &dyn Fn(&Path) -> Result<()>) -> Result<()> {
     real_dir(project)?;
-    let dirs = ArchiveDirs { src: parent_fd(project)?, stage: parent_fd(pending)?, done: parent_fd(verified)? };
-    let vault = parent_fd(archive)?;
-    let dev = dirs.src.metadata().at(project)?.dev();
-    if [(&dirs.stage, pending), (&dirs.done, verified), (&vault, archive)].iter()
-        .any(|(f, p)| f.metadata().map(|m| m.dev() != dev).unwrap_or_else(|_| { let _ = p; true }))
+    let dirs = ArchiveDirs { src: Dir::parent(project)?, stage: Dir::parent(pending)?, done: Dir::parent(verified)? };
+    let vault = Dir::parent(archive)?;
+    let dev = dirs.src.volume()?;
+    if dirs.stage.volume()? != dev || dirs.done.volume()? != dev || vault.volume()? != dev
+        || Dir::open(project)?.volume()? != dev
         || [pending, verified, archive].iter().any(|p| p.starts_with(project))
     {
         return Err(invalid("Vault y el proyecto deben estar en el mismo volumen y no superponerse."));
@@ -286,9 +283,9 @@ pub fn purge_verified(verified_root: &Path, id: &str) -> Result<()> {
 /// Sin ZIP solo devuelve el árbol. Nunca borra.
 pub fn resume_archive(project: &Path, archive: &Path, pending: &Path, verified: &Path, excludes: &super::Excludes, check: &dyn Fn(&Path) -> Result<()>) -> Result<()> {
     real_dir(pending)?;
-    let dirs = ArchiveDirs { src: parent_fd(project)?, stage: parent_fd(pending)?, done: parent_fd(verified)? };
-    let dev = dirs.src.metadata().at(project)?.dev();
-    if dirs.stage.metadata().at(pending)?.dev() != dev || dirs.done.metadata().at(verified)?.dev() != dev {
+    let dirs = ArchiveDirs { src: Dir::parent(project)?, stage: Dir::parent(pending)?, done: Dir::parent(verified)? };
+    let dev = dirs.src.volume()?;
+    if dirs.stage.volume()? != dev || dirs.done.volume()? != dev || Dir::open(pending)?.volume()? != dev {
         return Err(invalid("Vault y el proyecto deben estar en el mismo volumen."));
     }
     absent(project)?;
@@ -305,19 +302,22 @@ pub fn resume_archive(project: &Path, archive: &Path, pending: &Path, verified: 
     }
 }
 
-fn identity(m: &fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
-    (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+fn identity(file: &File, path: &Path) -> Result<(platform::Identity, u64, std::time::SystemTime)> {
+    let md = file.metadata().at(path)?;
+    Ok((platform::identity(file).at(path)?, md.len(), md.modified().at(path)?))
 }
 
 /// El llamador debe coordinar escrituras y usar un staging propio en el mismo volumen.
 pub fn restore_project(archive: &Path, project: &Path, staging: &Path) -> Result<()> {
-    let vault = parent_fd(archive)?;
-    let target = parent_fd(project)?;
-    let stage = parent_fd(staging)?;
-    let source = open_source(archive)?;
-    let before = identity(&source.metadata().at(archive)?);
-    let dev = before.0;
-    if target.metadata().at(project)?.dev() != dev || stage.metadata().at(staging)?.dev() != dev || vault.metadata().at(archive)?.dev() != dev {
+    let vault = Dir::parent(archive)?;
+    let target = Dir::parent(project)?;
+    let stage = Dir::parent(staging)?;
+    let name = file_name(archive)?;
+    let mut source = vault.open_file(name)?;
+    let before = identity(&source, archive)?;
+    let fingerprint = super::snapshot::fingerprint(&mut source).at(archive)?;
+    let dev = before.0.volume;
+    if target.volume()? != dev || stage.volume()? != dev || vault.volume()? != dev {
         return Err(invalid("La restauración debe permanecer en el mismo volumen."));
     }
     no_pending_retire(archive)?;
@@ -333,7 +333,7 @@ pub fn restore_project(archive: &Path, project: &Path, staging: &Path) -> Result
                 Err(e) if e.kind() == io::ErrorKind::NotFound => extract_to_staging(archive, staging)?,
                 Err(e) => return Err(e).at(staging),
             }
-            if identity(&source.metadata().at(archive)?) != before || identity(&fs::symlink_metadata(archive).at(archive)?) != before {
+            if identity(&source, archive)? != before || identity(&vault.open_file(name)?, archive)? != before {
                 return Err(invalid("El ZIP cambió durante la restauración; se conservó."));
             }
             rename_exclusive(&stage, staging, &target, project)?;
@@ -341,52 +341,37 @@ pub fn restore_project(archive: &Path, project: &Path, staging: &Path) -> Result
         Err(e) => return Err(e).at(project),
     }
     repair_internal_worktrees(project, &|| {
-        if fs::metadata(project).at(project)?.dev() != dev { return Err(invalid("El proyecto ya no está en el volumen del ZIP.")); }
+        if Dir::open(project)?.volume()? != dev { return Err(invalid("El proyecto ya no está en el volumen del ZIP.")); }
+        vault.check()?;
         Ok(())
     }).map_err(|e| invalid(format!("El proyecto se restauró pero no pude reparar sus worktrees: {e}. El ZIP se conservó; reintentá la restauración.")))?;
-    if identity(&source.metadata().at(archive)?) != before || identity(&fs::symlink_metadata(archive).at(archive)?) != before {
+    if identity(&source, archive)? != before || identity(&vault.open_file(name)?, archive)? != before {
         return Err(invalid("La restauración y un ZIP distinto quedaron presentes; no se borró el ZIP."));
     }
-    let name = c_name(archive.file_name().ok_or_else(|| invalid("ZIP inválido."))?)?;
     let private_name = format!(".penapp-retirar-{}", fsutil::unique_name());
-    let private_c = c_name(OsStr::new(&private_name))?;
-    let private_path = archive.parent().ok_or_else(|| invalid("ZIP inválido."))?.join(&private_name);
-    // SAFETY: el padre está anclado y mkdirat no reemplaza entradas existentes.
-    if unsafe { libc::mkdirat(vault.as_raw_fd(), private_c.as_ptr(), 0o700) } != 0 {
-        return Err(io::Error::last_os_error()).at(&private_path);
-    }
-    let private = open_dir_at(&vault, OsStr::new(&private_name), &private_path)?;
-    vault.sync_all().at(archive.parent().ok_or_else(|| invalid("ZIP inválido."))?)?;
-    // SAFETY: el ZIP se mueve sin reemplazo a un directorio privado exclusivo.
-    if unsafe { libc::renameatx_np(vault.as_raw_fd(), name.as_ptr(), private.as_raw_fd(), c"archivo.zip".as_ptr(), libc::RENAME_EXCL) } != 0 {
-        return Err(io::Error::last_os_error()).at(archive);
-    }
-    vault.sync_all().at(archive.parent().ok_or_else(|| invalid("ZIP inválido."))?)?;
-    private.sync_all().at(&private_path)?;
-    // SAFETY: se abre sin seguir enlaces dentro del directorio privado.
-    let fd = unsafe { libc::openat(private.as_raw_fd(), c"archivo.zip".as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK) };
-    if fd < 0 { return Err(io::Error::last_os_error()).at(&private_path); }
-    // SAFETY: fd fue devuelto por openat y tiene un único dueño.
-    let moved = unsafe { File::from_raw_fd(fd) };
-    let after = identity(&moved.metadata().at(&private_path)?);
-    if (after.0, after.1, after.2, after.3, after.4) != (before.0, before.1, before.2, before.3, before.4)
-        || identity(&source.metadata().at(archive)?) != after
+    let private_path = archive.with_file_name(&private_name);
+    let private_name = OsStr::new(&private_name);
+    vault.mkdir(private_name, 0o700, false)?;
+    let private = vault.child(private_name)?;
+    let retired_name = OsStr::new("archivo.zip");
+    vault.sync()?;
+    vault.rename(name, &private, retired_name)?;
+    vault.sync()?;
+    private.sync()?;
+    let mut moved = private.open_file(retired_name)?;
+    let after = identity(&moved, &private_path)?;
+    if after != before || identity(&source, archive)? != after
+        || super::snapshot::fingerprint(&mut moved).at(&private_path)? != fingerprint
     {
-        // SAFETY: no se pisa un nuevo ZIP que haya aparecido en el destino original.
-        let restored = unsafe { libc::renameatx_np(private.as_raw_fd(), c"archivo.zip".as_ptr(), vault.as_raw_fd(), name.as_ptr(), libc::RENAME_EXCL) };
-        if restored == 0 { vault.sync_all().at(archive.parent().ok_or_else(|| invalid("ZIP inválido."))?)?; }
+        if private.rename(retired_name, &vault, name).is_ok() { vault.sync()?; }
         return Err(invalid(format!("El ZIP cambió; se conservó en {} o en {}.", archive.display(), private_path.display())));
     }
-    // SAFETY: el archivo identificado está dentro de nuestro directorio privado exclusivo.
-    if unsafe { libc::unlinkat(private.as_raw_fd(), c"archivo.zip".as_ptr(), 0) } != 0 {
-        return Err(io::Error::last_os_error()).at(&private_path);
-    }
-    private.sync_all().at(&private_path)?;
-    // SAFETY: el directorio privado solo se elimina si quedó vacío.
-    if unsafe { libc::unlinkat(vault.as_raw_fd(), private_c.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
-        return Err(io::Error::last_os_error()).at(&private_path);
-    }
-    vault.sync_all().at(archive.parent().ok_or_else(|| invalid("ZIP inválido."))?)
+    drop((moved, source));
+    private.unlink(retired_name, false)?;
+    private.sync()?;
+    drop(private);
+    vault.unlink(private_name, true)?;
+    vault.sync()
 }
 
 /// Reescribe los enlaces de los worktrees internos de cada repo del árbol (la ruta pudo cambiar).
@@ -395,26 +380,28 @@ fn repair_internal_worktrees(root: &Path, check: &dyn Fn() -> Result<()>) -> Res
         for entry in fs::read_dir(dir).at(dir)? {
             let entry = entry.at(dir)?;
             let path = entry.path();
-            if entry.file_name() == ".git" || !entry.file_type().at(&path)?.is_dir() { continue; }
-            if let Ok(text) = fs::read_to_string(path.join(".git")) {
-                if text.lines().any(|l| l.starts_with("gitdir:") && l.contains("/.git/worktrees/")) {
-                    out.push(path.strip_prefix(repo).map_err(|_| invalid("Worktree fuera del repo."))?
-                        .to_str().ok_or_else(|| invalid("Ruta de worktree no es UTF-8."))?.to_string());
+            if entry.file_name() == ".git" || !real_entry(&entry).at(&path)? { continue; }
+            let git = path.join(".git");
+            if let Ok(mut source) = open_source(&git) {
+                let mut text = String::new();
+                source.read_to_string(&mut text).at(&git)?;
+                if super::git::is_linked_worktree(&text) {
+                    out.push(portable_rel(repo, &path)?);
                 }
             }
-            if !path.join(".git").is_dir() { linked(repo, &path, out)?; }
+            if !fs::symlink_metadata(&git).is_ok_and(|m| platform::real_directory(&m)) { linked(repo, &path, out)?; }
         }
         Ok(())
     }
     fn visit(dir: &Path, check: &dyn Fn() -> Result<()>) -> Result<()> {
-        if dir.join(".git").is_dir() {
+        if fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| platform::real_directory(&m)) {
             let mut wts = Vec::new();
             linked(dir, dir, &mut wts)?;
             super::git::repair_worktrees_with(dir, &wts, check)?;
         }
         for entry in fs::read_dir(dir).at(dir)? {
             let entry = entry.at(dir)?;
-            if entry.file_name() != ".git" && entry.file_type().at(&entry.path())?.is_dir() { visit(&entry.path(), check)?; }
+            if entry.file_name() != ".git" && real_entry(&entry).at(&entry.path())? { visit(&entry.path(), check)?; }
         }
         Ok(())
     }
@@ -422,38 +409,17 @@ fn repair_internal_worktrees(root: &Path, check: &dyn Fn() -> Result<()>) -> Res
 }
 
 fn open_archive(path: &Path) -> Result<ZipArchive<File>> {
-    ZipArchive::new(File::open(path).at(path)?).map_err(zip_err)
+    ZipArchive::new(open_source(path)?).map_err(zip_err)
 }
 
 fn open_source(path: &Path) -> Result<File> {
-    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).at(path)?;
-    if !file.metadata().at(path)?.is_file() {
-        return Err(invalid(format!("No es un archivo normal: {}", path.display())));
-    }
-    Ok(file)
+    Dir::parent(path)?.open_file(file_name(path)?)
 }
 
-fn c_name(name: &OsStr) -> Result<CString> {
-    CString::new(name.as_bytes()).map_err(|_| invalid("Nombre de archivo inválido."))
-}
-
-fn open_dir_at(parent: &File, name: &OsStr, display: &Path) -> Result<File> {
-    let name = c_name(name)?;
-    // SAFETY: parent está abierto y name es un C string válido.
-    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW) };
-    if fd < 0 { return Err(io::Error::last_os_error()).at(display); }
-    // SAFETY: fd es un descriptor nuevo devuelto por openat.
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-
-fn parent_at(root: &File, name: &str) -> Result<(File, CString)> {
+fn parent_at<'a>(root: &Dir, name: &'a str) -> Result<(Dir, &'a OsStr)> {
     let path = Path::new(name);
-    let mut dir = root.try_clone().at(path)?;
-    for c in path.parent().into_iter().flat_map(Path::components) {
-        let Component::Normal(part) = c else { return Err(invalid("Ruta de staging inválida.")); };
-        dir = open_dir_at(&dir, part, path)?;
-    }
-    Ok((dir, c_name(path.file_name().ok_or_else(|| invalid("Nombre de staging inválido."))?)?))
+    let parent = path.parent().ok_or_else(|| invalid("Ruta de staging inválida."))?;
+    Ok((root.descend(parent)?, file_name(path)?))
 }
 
 /// Valida nombres, tipos, duplicados y ancestros antes de escribir en staging.
@@ -468,8 +434,7 @@ fn inventory(zip: &mut ZipArchive<File>) -> Result<(u32, BTreeMap<String, Entry>
         let raw = std::str::from_utf8(f.name_raw()).map_err(|_| invalid("Nombre ZIP no es UTF-8."))?.to_string();
         let name = raw.strip_suffix('/').unwrap_or(&raw);
         let path = Path::new(name);
-        if name.is_empty() || name.contains('\\') || path.components().any(|c| !matches!(c, Component::Normal(_)))
-            || f.enclosed_name().as_deref() != Some(path)
+        if paths::check_key(name).is_err() || f.enclosed_name().as_deref() != Some(path)
         { return Err(invalid(format!("Ruta ZIP inválida: {raw}"))); }
         if !folded.insert(name.to_lowercase()) { return Err(invalid(format!("Ruta ZIP duplicada: {name}"))); }
         let unix = f.unix_mode().ok_or_else(|| invalid(format!("Faltan permisos de {name}")))?;
@@ -496,8 +461,8 @@ fn inventory(zip: &mut ZipArchive<File>) -> Result<(u32, BTreeMap<String, Entry>
     for name in entries.keys() {
         let mut parent = Path::new(name).parent();
         while let Some(p) = parent.filter(|p| !p.as_os_str().is_empty()) {
-            let key = p.to_str().ok_or_else(|| invalid("Ruta ZIP inválida."))?;
-            if !matches!(entries.get(key), Some(Entry::Dir(_))) {
+            let key = portable_rel(Path::new(""), p)?;
+            if !matches!(entries.get(&key), Some(Entry::Dir(_))) {
                 return Err(invalid(format!("Ancestro ZIP no es carpeta: {key}")));
             }
             parent = p.parent();
@@ -526,7 +491,7 @@ fn compare_streams(a: &mut dyn Read, b: &mut dyn Read, path: &Path) -> Result<()
 
 fn verify_excluding(zip: &mut ZipArchive<File>, root: &Path, excluded: &BTreeSet<String>) -> Result<()> {
     let (mode, entries) = inventory(zip)?;
-    if fs::metadata(root).at(root)?.mode() & 0o7777 != mode || scan_excluding(root, excluded)? != entries {
+    if platform::mode(&fs::symlink_metadata(root).at(root)?) != mode || scan_excluding(root, excluded)? != entries {
         return Err(invalid("El árbol no coincide con el ZIP."));
     }
     for (name, entry) in &entries {
@@ -567,19 +532,14 @@ fn create_archive_with(project: &Path, destination: &Path, excluded: &BTreeSet<S
         _ => Ok(n),
     })?;
     if fsutil::free_bytes(parent)? < size { return Err(invalid("No hay espacio suficiente para el ZIP.")); }
-    let parent_fd = File::open(parent).at(parent)?;
+    let parent_fd = Dir::open(parent)?;
     let tmp_name = format!(".penapp-vault-{}.tmp", fsutil::unique_name());
     let tmp = parent.join(&tmp_name);
-    let tmp_c = c_name(OsStr::new(&tmp_name))?;
-    let dst_c = c_name(destination.file_name().ok_or_else(|| invalid("Destino ZIP inválido."))?)?;
-    // SAFETY: parent_fd ancla el temporal al directorio abierto; EXCL y NOFOLLOW impiden reemplazos.
-    let fd = unsafe { libc::openat(parent_fd.as_raw_fd(), tmp_c.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW, 0o600) };
-    if fd < 0 { return Err(io::Error::last_os_error()).at(&tmp); }
-    // SAFETY: fd es un descriptor nuevo.
-    let file = unsafe { File::from_raw_fd(fd) };
+    let tmp_name = OsStr::new(&tmp_name);
+    let file = parent_fd.create(tmp_name)?;
     let result = (|| {
         let mut writer = ZipWriter::new(file);
-        writer.set_comment(format!("PENAPP1:{:o}", fs::metadata(project).at(project)?.mode() & 0o7777));
+        writer.set_comment(format!("PENAPP1:{:o}", platform::mode(&fs::symlink_metadata(project).at(project)?)));
         for (name, value) in &entries {
             let path = project.join(name);
             match value {
@@ -595,15 +555,12 @@ fn create_archive_with(project: &Path, destination: &Path, excluded: &BTreeSet<S
         file.sync_all().at(&tmp)?;
         let mut zip = ZipArchive::new(file).map_err(zip_err)?;
         verify_excluding(&mut zip, project, excluded)?;
-        // SAFETY: ambos nombres están anclados al mismo descriptor; EXCL impide pisar el destino.
-        if unsafe { libc::renameatx_np(parent_fd.as_raw_fd(), tmp_c.as_ptr(), parent_fd.as_raw_fd(), dst_c.as_ptr(), libc::RENAME_EXCL) } != 0 {
-            return Err(io::Error::last_os_error()).at(destination);
-        }
-        parent_fd.sync_all().at(parent)?;
+        drop(zip);
+        parent_fd.rename(tmp_name, &parent_fd, file_name(destination)?)?;
+        parent_fd.sync()?;
         Ok(())
     })();
-    // SAFETY: solo se intenta retirar el temporal exclusivo creado por esta operación.
-    if result.is_err() { unsafe { libc::unlinkat(parent_fd.as_raw_fd(), tmp_c.as_ptr(), 0); } }
+    if result.is_err() { let _ = parent_fd.unlink(tmp_name, false); }
     result
 }
 
@@ -619,74 +576,107 @@ pub fn extract_to_staging(archive: &Path, staging: &Path) -> Result<()> {
         _ => Ok(n),
     })?;
     if fsutil::free_bytes(parent)? < size { return Err(invalid("No hay espacio suficiente para restaurar.")); }
-    let parent_fd = File::open(parent).at(parent)?;
-    let stage_name = staging.file_name().ok_or_else(|| invalid("Destino de staging inválido."))?;
-    let stage_c = c_name(stage_name)?;
-    // SAFETY: parent_fd ancla el staging y mkdirat no reemplaza una entrada existente.
-    if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), stage_c.as_ptr(), 0o700) } != 0 {
-        return Err(io::Error::last_os_error()).at(staging);
-    }
-    let root_fd = open_dir_at(&parent_fd, stage_name, staging)?;
+    let parent_fd = Dir::open(parent)?;
+    let stage_name = file_name(staging)?;
+    absent(staging)?;
+    let layout: super::Snapshot = entries.iter().map(|(name, entry)| {
+        let kind = match entry {
+            Entry::Dir(mode) => super::Kind::DirMode { mode: *mode },
+            Entry::File(mode, size) => super::Kind::File { size: *size, mode: *mode, mtime_s: 0, mtime_ns: 0, digest: None },
+            Entry::Link(target) => super::Kind::Symlink { target: target.clone() },
+        };
+        (name.clone(), kind)
+    }).collect();
+    super::copy::probe(parent, staging, &layout, &super::Snapshot::new(), root_mode, &|| parent_fd.check())?;
+    parent_fd.mkdir(stage_name, 0o700, false)?;
+    let root_fd = parent_fd.child(stage_name)?;
     for (name, entry) in &entries {
         if matches!(entry, Entry::Dir(_)) {
-            let path = staging.join(name);
             let (parent, component) = parent_at(&root_fd, name)?;
-            // SAFETY: la ruta se recorre sin enlaces y mkdirat no reemplaza entradas.
-            if unsafe { libc::mkdirat(parent.as_raw_fd(), component.as_ptr(), 0o700) } != 0 {
-                return Err(io::Error::last_os_error()).at(&path);
-            }
+            parent.mkdir(component, 0o700, false)?;
         }
     }
     for (name, entry) in &entries {
         if let Entry::File(mode, size) = entry {
             let path = staging.join(name);
             let (parent, component) = parent_at(&root_fd, name)?;
-            // SAFETY: create_new y NOFOLLOW impiden sobrescribir o seguir enlaces.
-            let fd = unsafe { libc::openat(parent.as_raw_fd(), component.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW, 0o600) };
-            if fd < 0 { return Err(io::Error::last_os_error()).at(&path); }
-            // SAFETY: fd es un descriptor nuevo.
-            let mut target = unsafe { File::from_raw_fd(fd) };
+            let mut target = parent.create(component)?;
             let mut source = zip.by_name(name).map_err(zip_err)?;
             let written = io::copy(&mut (&mut source).take(size.saturating_add(1)), &mut target).at(&path)?;
             if written != *size { return Err(invalid(format!("Tamaño ZIP incorrecto: {name}"))); }
-            // SAFETY: target es un descriptor abierto de archivo creado por nosotros.
-            if unsafe { libc::fchmod(target.as_raw_fd(), *mode as libc::mode_t) } != 0 { return Err(io::Error::last_os_error()).at(&path); }
+            platform::set_mode(&target, *mode).at(&path)?;
             target.sync_all().at(&path)?;
         }
     }
     for (name, entry) in &entries {
         if let Entry::Link(target) = entry {
-            let path = staging.join(name);
             let (parent, component) = parent_at(&root_fd, name)?;
-            let target = c_name(OsStr::new(target))?;
-            // SAFETY: parent está anclado y symlinkat falla si el nombre ya existe.
-            if unsafe { libc::symlinkat(target.as_ptr(), parent.as_raw_fd(), component.as_ptr()) } != 0 {
-                return Err(io::Error::last_os_error()).at(&path);
-            }
+            parent.link(component, target)?;
         }
     }
     for (name, entry) in entries.iter().rev() {
         if let Entry::Dir(mode) = entry {
-            let path = staging.join(name);
             let (parent, component) = parent_at(&root_fd, name)?;
-            let dir = open_dir_at(&parent, OsStr::from_bytes(component.as_bytes()), &path)?;
-            // SAFETY: dir es un descriptor de directorio abierto sin seguir enlaces.
-            if unsafe { libc::fchmod(dir.as_raw_fd(), *mode as libc::mode_t) } != 0 { return Err(io::Error::last_os_error()).at(&path); }
-            dir.sync_all().at(&path)?;
+            let dir = parent.child(component)?;
+            dir.set_mode(*mode)?;
+            dir.sync()?;
         }
     }
-    // SAFETY: root_fd es el staging creado por nosotros.
-    if unsafe { libc::fchmod(root_fd.as_raw_fd(), root_mode as libc::mode_t) } != 0 { return Err(io::Error::last_os_error()).at(staging); }
+    root_fd.set_mode(root_mode)?;
     verify(&mut zip, staging)?;
-    root_fd.sync_all().at(staging)?;
-    parent_fd.sync_all().at(parent)?;
+    root_fd.sync()?;
+    parent_fd.sync()?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::{symlink, PermissionsExt}, io::Write};
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_unportable_names_before_archiving_or_restoring() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let project = root.join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("NUL.txt"), "conservar").unwrap();
+        let archive = root.join("project.zip");
+        assert!(create_archive(&project, &archive).is_err());
+        assert_eq!(fs::read(project.join("NUL.txt")).unwrap(), b"conservar");
+        assert!(!archive.exists());
+
+        let mut zip = ZipWriter::new(File::create(&archive).unwrap());
+        zip.set_comment("PENAPP1:755");
+        zip.start_file("NUL.txt", SimpleFileOptions::default().unix_permissions(0o644)).unwrap();
+        zip.finish().unwrap();
+        assert!(extract_to_staging(&archive, &root.join("staging")).is_err());
+        assert!(archive.is_file());
+        assert!(!root.join("staging").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn archive_refuses_an_explicit_acl_before_removing_project() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let project = root.join("project");
+        fs::create_dir(&project).unwrap();
+        let secret = project.join(".env");
+        fs::write(&secret, "conservar").unwrap();
+        assert!(Command::new("chmod").args(["+a", "everyone deny write"]).arg(&secret).status().unwrap().success());
+        let archive = root.join("project.zip");
+        let (pending, verified) = staging_dirs(&root).unwrap();
+        let err = archive_project(&project, &archive, &pending.join("p"), &verified.join("p"), &super::super::Excludes::default())
+            .unwrap_err();
+        assert!(err.to_string().contains(".env"), "{err}");
+        assert!(!archive.exists());
+        assert_eq!(fs::read(&secret).unwrap(), b"conservar");
+        assert!(Command::new("chmod").arg("-N").arg(&secret).status().unwrap().success());
+    }
+    use std::{fs, io::Write};
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
     #[test]
     fn archive_excludes_only_safe_regenerable_directories() {
@@ -795,7 +785,7 @@ mod tests {
         let pending = root.join("pending/proyecto");
         fs::rename(&project, &pending).unwrap();
         fs::write(pending.join("datos"), "editado").unwrap();
-        let dirs = ArchiveDirs { src: parent_fd(&project).unwrap(), stage: parent_fd(&pending).unwrap(), done: parent_fd(&root.join("verified/proyecto")).unwrap() };
+        let dirs = ArchiveDirs { src: Dir::parent(&project).unwrap(), stage: Dir::parent(&pending).unwrap(), done: Dir::parent(&root.join("verified/proyecto")).unwrap() };
         assert!(complete_archive(&project, &zip, &pending, &root.join("verified/proyecto"), &omitted, &dirs, &|_| Ok(())).is_err());
         assert_eq!(fs::read(project.join("datos")).unwrap(), b"editado");
         assert!(zip.exists());
@@ -817,7 +807,7 @@ mod tests {
         fs::rename(&project, &pending).unwrap();
         fs::create_dir(pending.join("node_modules/.git")).unwrap();
         let done = root.join("verified/proyecto");
-        let dirs = ArchiveDirs { src: parent_fd(&project).unwrap(), stage: parent_fd(&pending).unwrap(), done: parent_fd(&done).unwrap() };
+        let dirs = ArchiveDirs { src: Dir::parent(&project).unwrap(), stage: Dir::parent(&pending).unwrap(), done: Dir::parent(&done).unwrap() };
         assert!(complete_archive(&project, &zip, &pending, &done, &omitted, &dirs, &|_| Ok(())).is_err());
         assert!(project.join("node_modules/.git").exists());
         assert!(zip.exists());
@@ -840,6 +830,7 @@ mod tests {
         assert!(!root.join("pending/stage").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn purge_frees_verified_tree_and_zip_restores_identically() {
         let t = tempfile::tempdir().unwrap();
@@ -1016,6 +1007,7 @@ mod tests {
         assert!(!zip.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn namespace_creation_refuses_symlink() {
         let t = tempfile::tempdir().unwrap();
@@ -1029,6 +1021,7 @@ mod tests {
         assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn roundtrip_project_preserves_git_loose_files_symlinks_and_modes() {
         let t = tempfile::tempdir().unwrap();
@@ -1111,6 +1104,7 @@ mod tests {
         assert!(extract_to_staging(&zip, &root.join("stage")).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn refuses_unsupported_fifo_without_touching_source() {
         let t = tempfile::tempdir().unwrap();
@@ -1118,7 +1112,7 @@ mod tests {
         let project = root.join("proyecto");
         fs::create_dir(&project).unwrap();
         let fifo = project.join("fifo");
-        let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
         // SAFETY: c es una ruta terminada en NUL dentro de un directorio temporal.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         assert!(create_archive(&project, &root.join("proyecto.zip")).is_err());
