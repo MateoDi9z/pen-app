@@ -13,7 +13,7 @@
     return s < 60 ? `${Math.round(s)} s` : `${Math.round(s / 60)} min`
   }
   const dir = (k: typeof a extends null ? never : NonNullable<typeof a>['job']['kind']) =>
-    k === 'bring' ? ' → Mac' : k === 'clean' ? '' : ' → pendrive'
+    k === 'bring' ? ' → equipo' : k === 'clean' ? '' : ' → pendrive'
   const vaultWords = { archive: 'Archivando en Vault', restore: 'Restaurando de Vault', vault_retry: 'Reintentando Vault de' } as Record<string, string>
   const queued = (j: (typeof store.queue)[number]) =>
     j.kind === 'clean' ? `limpiar ${jobLabel(j)}` : isVault(j) ? `${vaultWords[j.kind as string]} ${jobLabel(j)}` : jobLabel(j)
@@ -25,7 +25,7 @@
     {#if job}
       <span class="what">
         {#if deleting}
-          Borrando {jobLabel(job)} de la Mac
+          Borrando {jobLabel(job)} del equipo
         {:else if isVault(job)}
           {queued(job)}
         {:else}

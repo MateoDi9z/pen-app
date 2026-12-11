@@ -1,0 +1,89 @@
+name: Pruebas y paquetes
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        default: ''
+    secrets:
+      signing_key:
+        required: false
+      signing_password:
+        required: false
+
+jobs:
+  package:
+    name: ${{ matrix.os }} · ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: darwin, arch: aarch64, runner: macos-15, bundle: app }
+          - { os: darwin, arch: x86_64, runner: macos-15-intel, bundle: app }
+          - { os: linux, arch: aarch64, runner: ubuntu-24.04-arm, bundle: appimage }
+          - { os: linux, arch: x86_64, runner: ubuntu-24.04, bundle: appimage }
+          - { os: windows, arch: aarch64, runner: windows-11-arm, bundle: nsis }
+          - { os: windows, arch: x86_64, runner: windows-2022, bundle: nsis }
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARCH: ${{ matrix.arch }}
+      PLATFORM: ${{ matrix.os }}
+      BUNDLE: ${{ matrix.bundle }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libfuse2t64 patchelf xdg-utils
+      - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Comprobar arquitectura nativa
+        run: rustc -vV | grep -E "^host[:] ${ARCH}-"
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+      - run: bun run check
+      - run: bun test scripts/paths.test.ts
+      - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Prueba de integridad del manifiesto
+        if: matrix.runner == 'ubuntu-24.04'
+        run: python3 -B -m unittest discover -s scripts
+      - name: Empaquetar para validar el instalador
+        if: inputs.version == ''
+        run: bun tauri build --bundles "$BUNDLE"
+      - name: Empaquetar y firmar la actualización
+        if: inputs.version != ''
+        env:
+          PUBLIC_KEY: ${{ vars.TAURI_SIGNING_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.signing_key }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.signing_password }}
+        run: |
+          : "${PUBLIC_KEY:?Falta la clave pública}" "${TAURI_SIGNING_PRIVATE_KEY:?Falta la clave privada}"
+          node -e 'require("fs").writeFileSync("release.conf.json",JSON.stringify({version:process.env.VERSION,bundle:{createUpdaterArtifacts:true},plugins:{updater:{pubkey:process.env.PUBLIC_KEY}}}))'
+          bun tauri build --bundles "$BUNDLE" --config release.conf.json
+          base=src-tauri/target/release/bundle
+          case "$PLATFORM" in
+            darwin)  files=("$base"/macos/*.app.tar.gz); suffix=.app.tar.gz ;;
+            linux)   files=("$base"/appimage/*.AppImage); suffix=.AppImage ;;
+            windows) files=("$base"/nsis/*-setup.exe); suffix=-setup.exe ;;
+          esac
+          [[ ${#files[@]} == 1 && -s "${files[0]}" && -s "${files[0]}.sig" ]]
+          mkdir release
+          cp "${files[0]}" "release/PENAPP-${ARCH}${suffix}"
+          cp "${files[0]}.sig" "release/PENAPP-${ARCH}${suffix}.sig"
+      - uses: actions/upload-artifact@v4
+        if: inputs.version != ''
+        with:
+          name: package-${{ matrix.os }}-${{ matrix.arch }}
+          path: release/
+          if-no-files-found: error

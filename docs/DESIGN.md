@@ -2,6 +2,12 @@
 
 > Estado: **aprobado** · 2026-12-03 · v1 implementada (rama `feat/v1`)
 
+**Extensión de escritorio:** el [diseño multiplataforma](superpowers/specs/2026-12-11-soporte-multiplataforma-design.md)
+amplía el alcance original a macOS, Windows y Linux de 64 bits. En este documento histórico,
+«Mac» representa el equipo de trabajo; las claves persistidas `mac_root` y `mac` conservan sus
+nombres para leer préstamos anteriores. El catálogo sigue siendo local. Para requisitos,
+formatos de disco, instalación, actualizaciones firmadas y verificación, ver [Plataformas](PLATAFORMAS.md).
+
 ## 1. Qué es y por qué
 
 Todo el desarrollo vive en un pendrive. La Mac tiene poco disco (228 GB, ~17 GB libres hoy) y

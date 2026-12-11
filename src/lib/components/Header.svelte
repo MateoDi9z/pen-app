@@ -32,12 +32,12 @@
     ejecting = true
     try {
       const hs = await driveHolders()
-      const where = (p: string | null) => (p ? ` — ${p.replace(/^\/Volumes\/[^/]+\/?/, '') || 'raíz del disco'}` : '')
+      const where = (p: string | null) => (p ? ` — ${p}` : '')
       const list = hs.slice(0, 12).map((h) => `• ${h.name || '?'} (PID ${h.pid})${where(h.path)}`).join('\n')
       const more = hs.length > 12 ? `\n… y ${hs.length - 12} más` : ''
       const msg = hs.length
         ? `Estos procesos están usando ${name} y se van a cerrar. Lo que no esté guardado en ellos se pierde.\n\n${list}${more}`
-        : `No encuentro procesos tuyos usando ${name}: puede ser uno del sistema (como Spotlight). ¿Probar expulsar igual?`
+        : `No encuentro procesos tuyos usando ${name}: puede ser uno del sistema. ¿Probar expulsar igual?`
       const ok = await ask(msg, {
         title: 'Forzar expulsión',
         kind: 'warning',

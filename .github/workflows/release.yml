@@ -1,67 +1,64 @@
 name: Release
-
-# Desde GitHub: Actions → Release → Run workflow → versión (ej. 0.2.0).
-# Crea el tag v<versión> sobre el commit elegido, compila la app y publica el release con el comando
-# para instalar, los commits directos (sin PR) desde el tag anterior y las notas que genera GitHub (PRs y contribuidores).
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Versión (sin la v), ej. 0.2.0'
+        description: 'Versión (sin la v), ej. 0.4.0'
         required: true
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.version }}
+  cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build y release (macOS, Apple Silicon)
-    runs-on: macos-latest
-    env:
-      TAG: v${{ inputs.version }}
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "Usá X.Y.Z"; exit 1; }
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION"; then echo "El tag ya existe"; exit 1; fi
+  build:
+    needs: validate
+    uses: ./.github/workflows/packages.yml
+    with:
+      version: ${{ inputs.version }}
+    secrets:
+      signing_key: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      signing_password: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # historia y tags completos para armar la lista de cambios
-      - name: Validar la versión
-        run: |
-          echo "${{ inputs.version }}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "Versión inválida: usá X.Y.Z"; exit 1; }
-          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then echo "El tag $TAG ya existe"; exit 1; fi
-      - uses: oven-sh/setup-bun@v2
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
         with:
-          workspaces: src-tauri
-      - name: Dependencias del frontend
-        run: bun install --frozen-lockfile
-      - name: Build de la app
-        run: bun tauri build --bundles app --config '{"version":"${{ inputs.version }}"}'
-      - name: Empaquetar
-        run: tar -czf PENAPP-aarch64.app.tar.gz -C src-tauri/target/release/bundle/macos PENAPP.app
-      - name: Publicar el release
-        env:
+          pattern: package-*
+          merge-multiple: true
+          path: release/
+      - env:
+          VERSION: ${{ inputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          python3 scripts/release_manifest.py release "$GITHUB_REPOSITORY" "$VERSION"
           cat > notes.md <<'NOTES'
-          ## Instalar
-
-          ```sh
-          curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/install.sh | sh
-          ```
-
-          Mac con Apple Silicon. Deja `PENAPP.app` en `/Applications`.
-
+          ## Instalación
+          Elegí `aarch64` para ARM64 o `x86_64` para Intel/AMD.
+          macOS: `.app.tar.gz` o `install.sh`. Linux: `.AppImage`. Windows: `-setup.exe`.
           NOTES
-          # Commits que no pasaron por un PR (los de PR terminan en "(#N)" y ya los lista GitHub abajo);
-          # sin los commits de versión. La sección solo aparece si hay alguno.
           PREV=$(git describe --tags --abbrev=0 2>/dev/null || true)
           DIRECT=$(git log --no-merges --reverse --format='* %s (%H)' "${PREV:+$PREV..}HEAD" \
             | grep -Ev '\(#[0-9]+\) \([0-9a-f]+\)$|^\* chore: v[0-9]+\.[0-9]+\.[0-9]+ ' || true)
-          if [ -n "$DIRECT" ]; then
-            printf '## Commits directos (sin PR)\n\n%s\n\n' "$DIRECT" >> notes.md
-          fi
-          # --generate-notes suma abajo lo de GitHub: PRs mergeados con autor y link, nuevos contribuidores y Full Changelog.
-          gh release create "$TAG" --target "${{ github.sha }}" \
-            --title "PENAPP $TAG" \
-            --generate-notes --notes-file notes.md \
-            PENAPP-aarch64.app.tar.gz scripts/install.sh
+          if [ -n "$DIRECT" ]; then printf '\n## Commits directos (sin PR)\n\n%s\n' "$DIRECT" >> notes.md; fi
+          gh release create "v$VERSION" --draft --target "$GITHUB_SHA" --title "PENAPP v$VERSION" \
+            --generate-notes --notes-file notes.md release/* scripts/install.sh
+          gh release edit "v$VERSION" --draft=false

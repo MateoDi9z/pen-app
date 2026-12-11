@@ -88,7 +88,7 @@
         return { text: `copiando ${p.bytes_total ? Math.floor((p.bytes_done / p.bytes_total) * 100) : 0} %` }
       if (p.phase === 'verifying') return { text: 'verificando…' }
       if (p.phase === 'cleaning') return { text: 'limpiando pendrive' }
-      if (p.phase === 'deleting') return { text: 'borrando de la Mac…' }
+      if (p.phase === 'deleting') return { text: 'borrando del equipo…' }
       return { text: 'terminando…' }
     }
     if (store.queue.some((j) => j.kind !== 'clean' && keyOf(j.repo) === key)) return { text: 'en cola' }
@@ -131,7 +131,7 @@
     <button class="link name" onclick={() => (store.dialog = { kind: 'project', id: project.id })}>{project.name}</button>
     <span class="muted">{repos.length} {repos.length === 1 ? 'repo' : 'repos'}</span>
     {#if !(side === 'drive' && disabled)}
-      <button class="pill" title="Lo que ocupa {side === 'mac' ? 'en la Mac' : 'en el pendrive'}, con dependencias y todo. Tocá para recalcular." onclick={measure}>
+      <button class="pill" title="Lo que ocupa {side === 'mac' ? 'en el equipo' : 'en el pendrive'}, con dependencias y todo. Tocá para recalcular." onclick={measure}>
         {size == null ? '…' : humanBytes(size)}
       </button>
     {/if}
@@ -163,8 +163,8 @@
         {#if fits(r) || r.location === 'both'}
           <button
             class="link term"
-            title="Abrir en Finder"
-            aria-label="Abrir {label(r)} en Finder"
+            title="Abrir carpeta"
+            aria-label="Abrir la carpeta de {label(r)}"
             onclick={() => openIn(project.id, r.path, side === 'mac', true).catch(fail)}
           >
             <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
@@ -173,8 +173,8 @@
           </button>
           <button
             class="link term"
-            title="Abrir en Warp"
-            aria-label="Abrir {label(r)} en Warp"
+            title="Abrir terminal"
+            aria-label="Abrir una terminal en {label(r)}"
             onclick={() => openIn(project.id, r.path, side === 'mac', false).catch(fail)}>&gt;_</button>
         {/if}
         {#if st.prep}

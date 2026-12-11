@@ -34,7 +34,7 @@
     {#each list.slice(0, 200) as c (c.path)}
       <li>
         <span class="path">{c.path}</span>
-        <span class="muted">Mac: {estado(c.base, c.mac)} · pendrive: {estado(c.base, c.drive)}</span>
+        <span class="muted">Equipo: {estado(c.base, c.mac)} · pendrive: {estado(c.base, c.drive)}</span>
       </li>
     {/each}
   </ul>
@@ -43,7 +43,7 @@
   {#if error}<p class="err">{error}</p>{/if}
   {#snippet footer()}
     <button onclick={close}>Cancelar</button>
-    <button class="primary" onclick={useMac}>Usar la versión de la Mac</button>
+    <button class="primary" onclick={useMac}>Usar la versión del equipo</button>
   {/snippet}
 </Modal>
 

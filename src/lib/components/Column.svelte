@@ -11,7 +11,7 @@
   const off = $derived(side === 'drive' && !connected)
   const free = $derived(side === 'mac' ? v?.mac_free : v?.drive.free)
   const title = $derived(
-    `${side === 'mac' ? 'EN ESTA MAC' : (v?.drive.name ?? '').toUpperCase()}${free == null ? '' : ` · ${humanBytes(free)} libres`}`,
+    `${side === 'mac' ? 'EN ESTE EQUIPO' : (v?.drive.name ?? '').toUpperCase()}${free == null ? '' : ` · ${humanBytes(free)} libres`}`,
   )
   const mine = (loc: string) => (side === 'mac' ? loc === 'mac' || loc === 'both' : loc === 'drive' || loc === 'missing')
   const projects = $derived(
@@ -25,8 +25,8 @@
     {#if !off}
       <button
         class="link"
-        title="Abrir la carpeta de proyectos en Finder"
-        aria-label="Abrir la carpeta de proyectos en Finder"
+        title="Abrir la carpeta de proyectos"
+        aria-label="Abrir la carpeta de proyectos"
         onclick={() => openRoot(side === 'mac').catch((e) => store.notices.push(String(e)))}
       >
         <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">

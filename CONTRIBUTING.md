@@ -16,9 +16,14 @@ mantenedor antes de mergearse. Nadie pushea directo a `master`.
    bun install
    just check   # clippy -D warnings + svelte-check
    just test    # tests del motor
+   bun test scripts/paths.test.ts
    ```
 
 5. Abrí el PR contra `master` explicando el qué y el porqué. El CI tiene que quedar en verde.
+
+La [guía multiplataforma](docs/PLATAFORMAS.md) tiene las dependencias por sistema, la prueba
+manual con datos descartables y el procedimiento para publicar. La compilación cruzada no
+sustituye la ejecución nativa: revisá los resultados de cada variante en Actions.
 
 ## Reglas cortas
 

@@ -76,7 +76,7 @@ async function notify(job: JobInfo, result: JobResult) {
   let body: string | null = null
   if (result.type === 'error') body = result.message
   else if (result.type === 'conflicts') body = `${name}: hay conflictos, resolvelos en PENAPP`
-  else if (result.type === 'ok' && job.kind === 'bring') body = `${name} ya está en la Mac`
+  else if (result.type === 'ok' && job.kind === 'bring') body = `${name} ya está en el equipo`
   else if (result.type === 'ok' && job.kind === 'archive') body = `${name} quedó archivado en Vault`
   else if (result.type === 'ok' && job.kind === 'restore') body = `${name} volvió de Vault al pendrive`
   else if (result.type === 'ok' && typeof job.kind === 'object') body = `${name} volvió al pendrive`
