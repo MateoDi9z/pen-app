@@ -389,7 +389,10 @@ archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de
 - **Izquierda: en esta Mac. Derecha: en el pendrive.** Cada proyecto es una tarjeta con logo,
   nombre y sus repos de ese lado. Un proyecto con repos repartidos aparece en las dos columnas, cada
   tarjeta con los suyos.
-- Cada repo: checkbox + estado. "Todos" marca todos. El botón de la tarjeta mueve los marcados (o
+- Cada repo: checkbox, rama del checkout de ese lado y estado. Si no se puede leer, se muestra
+  la última rama conocida, identificada como tal; si nunca se pudo leer, no se inventa una.
+  Las ramas se actualizan con los eventos y al enfocar la ventana, sin consultas periódicas.
+  "Todos" marca todos. El botón de la tarjeta mueve los marcados (o
   todos si no hay ninguno marcado) al otro lado.
 - **Barra de actividad** abajo: operación actual con progreso (archivos, bytes, MB/s, tiempo
   restante, cancelar), cola, y panel de logs desplegable con la salida de la preparación.

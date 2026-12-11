@@ -127,12 +127,16 @@
   </div>
   {#each repos as r (r.path)}
     {@const st = status(r)}
+    {@const branch = side === 'mac' ? r.branch_mac : r.branch_drive}
     <div class="row">
       <label>
         <input type="checkbox" disabled={!fits(r)} checked={marked.includes(r.path)} onchange={() => toggle(r.path)} />
         <span title={r.name ? r.path : undefined}>{label(r)}</span>
       </label>
       <span class="acts">
+        {#if branch}
+          <span class="pill branch" title="{branch.last_known ? 'Última rama conocida' : 'Rama'}: {branch.name}" aria-label="{branch.last_known ? 'Última rama conocida' : 'Rama'}: {branch.name}">{branch.last_known ? 'últ. ' : ''}{branch.name}</span>
+        {/if}
         {#if fits(r) || r.location === 'both'}
           <button
             class="link term"
@@ -207,6 +211,7 @@
   @keyframes spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
   .pill { flex: none; padding: 0 8px; border-radius: 999px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .branch { flex: 0 1 auto; min-width: 0; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: var(--surface); border: 1px solid var(--border); }
   img, .logo { width: 24px; height: 24px; border-radius: 6px; flex: none; object-fit: contain; }
   .logo { display: grid; place-items: center; color: #fff; font-size: 11px; font-weight: 600; }
 </style>

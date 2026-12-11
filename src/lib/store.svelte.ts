@@ -176,6 +176,7 @@ export function handleEvent(e: Event) {
 
 export async function start() {
   await api.onEvent(handleEvent)
+  window.addEventListener('focus', refresh)
   await refresh()
   checkUpdate()
 }

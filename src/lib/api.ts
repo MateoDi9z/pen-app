@@ -33,6 +33,7 @@ export type JobResult =
   | { type: 'error'; message: string }
   | { type: 'cancelled' }
 export type Excludes = { dirs: string[]; files: string[] }
+export type BranchView = { name: string; last_known: boolean }
 export type RepoView = {
   path: string
   name: string | null
@@ -41,6 +42,8 @@ export type RepoView = {
   steps_in_worktrees: boolean
   setup: SetupStatus
   pending_clean: boolean
+  branch_mac: BranchView | null
+  branch_drive: BranchView | null
 }
 export type ProjectView = {
   id: string
