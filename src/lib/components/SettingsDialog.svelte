@@ -21,6 +21,8 @@
   let files = $state(v.excludes.files.join('\n'))
   let error = $state('')
   let migrating = $state(false)
+  // solo si la carpeta vieja (la guardada, no la que se está editando) existe en el pendrive
+  let oldLayout = $state(v.drive.status === 'connected' && !v.drive.root.endsWith('/penapp/workdir'))
   let theme = $state(v.theme)
 
   // se aplica al toque, sin esperar a Guardar (que se bloquea con repos en la Mac)
@@ -98,6 +100,7 @@
     try {
       await migrateDrive()
       driveRoot = (await getView()).drive.root
+      oldLayout = false
       await refresh()
     } catch (e) {
       error = String(e)
@@ -120,7 +123,7 @@
   <label>Carpeta de proyectos en el pendrive
     <span class="field"><input type="text" bind:value={driveRoot} /><button onclick={pickDrive}>Elegir…</button></span>
   </label>
-  {#if !welcome && !driveRoot.endsWith('/penapp/workdir')}
+  {#if !welcome && oldLayout}
     <p class="muted">Tu biblioteca usa el formato anterior. Migrala al nuevo formato antes de usar Vault.</p>
     <button disabled={migrating} onclick={migrate}>{migrating ? 'Migrando…' : 'Migrar biblioteca…'}</button>
   {/if}

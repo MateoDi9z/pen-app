@@ -42,7 +42,11 @@ fn scan_repos(root: &Path) -> Result<Vec<RepoWorktrees>> {
             let mut worktrees = Vec::new();
             for item in out.stdout.split(|b| *b == 0).filter_map(|line| line.strip_prefix(b"worktree ")) {
                 let wt = Path::new(std::ffi::OsStr::from_bytes(item));
-                let wt = wt.canonicalize().at(wt)?;
+                // Worktree borrado a mano: git todavía lo lista (prunable), pero no hay nada que mover.
+                let wt = match wt.canonicalize() {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    r => r.at(wt)?,
+                };
                 if wt == dir { continue; }
                 let rel = wt.strip_prefix(dir).map_err(|_| EngineError::Invalid(format!("El worktree {} está fuera de {}.", wt.display(), dir.display())))?;
                 worktrees.push(rel.to_str().ok_or_else(|| EngineError::Invalid("Ruta de worktree no es UTF-8.".into()))?.to_string());
@@ -304,6 +308,24 @@ mod tests {
         let repo = volume.join("penapp/workdir/proyecto/repo");
         crate::engine::testutil::git(&repo.join(".worktrees/wt"), &["status", "--porcelain"]);
         assert_eq!(cfg.drives[0].root, volume.join("penapp/workdir"));
+    }
+
+    #[test]
+    fn migrates_ignoring_worktree_deleted_by_hand() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let data = root.join("data");
+        let volume = root.join("volume");
+        let old = volume.join("old");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&old).unwrap();
+        crate::engine::testutil::repo_with_worktree(&old.join("repo"));
+        fs::remove_dir_all(old.join("repo/.worktrees/wt")).unwrap();
+        let mut cfg = Config::default();
+        cfg.drives[0].root = old;
+        migrate(&data, &mut cfg, &volume).unwrap();
+        assert_eq!(cfg.drives[0].root, volume.join("penapp/workdir"));
+        assert!(!data.join(INTENT).exists());
     }
 
     #[test]
