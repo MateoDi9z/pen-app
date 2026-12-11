@@ -138,7 +138,8 @@ pub fn worktrees(repo: &Path) -> Result<Vec<Worktree>> {
 /// Borra el worktree `path` de `repo`, con sus cambios sin commitear. Si la carpeta existe tiene
 /// que estar dentro de `root`; si ya no existe, solo se borra el registro.
 pub fn remove_worktree(repo: &Path, root: &Path, path: &str) -> Result<()> {
-    let wt = worktrees(repo)?.into_iter().find(|w| w.path == path)
+    // como rutas: Git en Windows las devuelve con `/`
+    let wt = worktrees(repo)?.into_iter().find(|w| Path::new(&w.path) == Path::new(path))
         .ok_or_else(|| EngineError::Invalid(format!("{path} no es un worktree de {}.", repo.display())))?;
     if !wt.missing {
         guard(Path::new(path), root)?;

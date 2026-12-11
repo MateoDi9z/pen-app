@@ -72,7 +72,8 @@ fn init_is_idempotent_and_preserves_existing_agents() {
     assert!(Command::new("git").args(["init", "-q"]).current_dir(t.path()).status().unwrap().success());
     let agents = t.path().join("AGENTS.md");
     std::fs::write(&agents, "Reglas propias\n").unwrap();
-    assert!(pen(t.path(), t.path(), &["init"]).status.success());
+    let out = pen(t.path(), t.path(), &["init"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let first = std::fs::read(&agents).unwrap();
     assert!(pen(t.path(), t.path(), &["init"]).status.success());
     assert_eq!(first, std::fs::read(&agents).unwrap());
@@ -257,7 +258,8 @@ fn status_shows_vault_for_disconnected_workdir() {
     let out = pen(t.path(), t.path(), &["status"]);
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains(&t.path().join("disco/penapp/vault").display().to_string()), "{text}");
+    // armada como la arma `pen status`, con los mismos separadores
+    assert!(text.contains(&workdir.parent().unwrap().join("vault").display().to_string()), "{text}");
     assert_eq!(text.matches("Vault:").count(), 1);
     assert!(text.contains("desconectado"));
 }

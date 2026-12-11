@@ -261,7 +261,8 @@ fn admission_observes_config_after_concurrent_edit() {
     core.shared.lock().unwrap().config.projects[0].dir = "New".into();
     drop(gate);
     let reply = thread.join().unwrap();
-    assert!(reply.contains("New/r"), "{reply}");
+    let message: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert!(message["message"].as_str().unwrap().contains(&mac.join("New").join("r").display().to_string()), "{reply}");
     assert!(!mac.join("Old/r").exists());
     assert_eq!(std::fs::read_to_string(mac.join("New/r/file")).unwrap(), "New");
 }

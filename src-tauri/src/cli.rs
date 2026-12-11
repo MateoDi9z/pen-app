@@ -122,6 +122,7 @@ fn init(cwd: &Path, data: &Path) -> Result<(), String> {
             }
             file.write_all(updated.as_bytes())?;
             file.sync_all()?;
+            drop(file); // en Windows ReplaceFileW no reemplaza con el temporal abierto
             publish_agents(&tmp, &path, &old, original.as_ref())
         })();
         if result.is_err() { let _ = std::fs::remove_file(&tmp); }
@@ -189,7 +190,7 @@ fn list(data: &Path, filter: Option<&String>) -> Result<(), String> {
             let id = repo_key(&project.id, &repo.path);
             if filter.as_ref().is_some_and(|f| !format!("{id} {} {}", project.name, repo.name.as_deref().unwrap_or("")).to_lowercase().contains(f)) { continue; }
             let loc = state.repos.get(&id).map(|s| s.location).unwrap_or(Location::Missing);
-            let label = match loc { Location::Drive => "pendrive", Location::Mac => "Mac", Location::Both => "ambos", Location::Missing => "desconocida" };
+            let label = match loc { Location::Drive => "pendrive", Location::Mac => "equipo", Location::Both => "ambos", Location::Missing => "desconocida" };
             let paths = config.repo_paths(&project.id, &repo.path).map_err(|e| e.to_string())?;
             print!("{id}\t{label}");
             if paths.mac.is_dir() { print!("\t{}", paths.mac.display()); }
