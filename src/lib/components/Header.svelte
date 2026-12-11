@@ -2,7 +2,8 @@
   import { ask } from '@tauri-apps/plugin-dialog'
   import logo from '../../assets/logo.svg'
   import { driveHolders, ejectDrive, forceEject } from '../api'
-  import { installUpdate, refresh, store } from '../store.svelte'
+  import { installUpdate, refresh, store, visibleDrive } from '../store.svelte'
+  import { MOD, SHIFT } from '../keyboard'
 
   let ejecting = $state(false)
   /** Aparece "Forzar…" recién cuando expulsar falló. */
@@ -56,7 +57,8 @@
     }
   }
 
-  const d = $derived(store.view?.drive)
+  const d = $derived(visibleDrive())
+  const primary = $derived(d != null && d.id === store.view?.drive.id)
   const pill = $derived(
     !d ? '' :
     d.status === 'connected' ? `● ${d.name} conectado` :
@@ -74,7 +76,7 @@
       {store.updating ? 'Actualizando…' : `⬆ Actualizar a v${store.update}`}
     </button>
   {/if}
-  {#if d?.status !== 'disconnected' && d}
+  {#if primary && d && d.status !== 'disconnected'}
     <button
       disabled={ejecting || busy}
       title={busy ? 'Hay traslados en curso: esperá a que terminen.' : `Expulsar ${d.name}`}
@@ -84,13 +86,15 @@
       <button class="danger" disabled={ejecting || busy} title="Cerrar lo que está usando {d.name} y expulsarlo" onclick={force}>Forzar…</button>
     {/if}
   {/if}
-  <button onclick={() => (store.dialog = { kind: 'project', id: null })}>+ Proyecto</button>
-  <button onclick={() => (store.dialog = { kind: 'vault' })}>Vault</button>
-  <button onclick={() => (store.dialog = { kind: 'settings' })} aria-label="Ajustes">⚙</button>
+  <button id="new-project" disabled={!primary} title={primary ? `Agregar proyecto (${MOD}N)` : 'Por ahora se pueden crear proyectos en el disco principal'} onclick={() => (store.dialog = { kind: 'project', id: null })}>+ Proyecto</button>
+  <button id="order-projects" disabled={(store.view?.projects.length ?? 0) < 2} aria-label="Ordenar proyectos" title={`Ordenar proyectos (${MOD}${SHIFT}O)`} onclick={() => (store.dialog = { kind: 'order' })}>Ordenar</button>
+  <button disabled={!primary} title={primary ? 'Abrir Vault' : 'Vault está disponible para el disco principal'} onclick={() => (store.dialog = { kind: 'vault' })}>Vault</button>
+  <button id="settings" disabled={!primary} onclick={() => (store.dialog = { kind: 'settings' })} aria-label="Ajustes" title={`Ajustes (${MOD},)`}>⚙</button>
+  <button id="shortcuts" disabled={!store.view} onclick={() => (store.dialog = { kind: 'shortcuts' })} aria-label="Atajos de teclado" title="Atajos de teclado (?)">?</button>
 </header>
 
 <style>
-  header { display: flex; align-items: center; gap: 8px; padding: 8px 16px; border-bottom: 1px solid var(--border); }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 16px; border-bottom: 1px solid var(--border); }
   strong { flex: 1; }
   .pill { color: var(--muted); }
   .danger { color: var(--danger); }

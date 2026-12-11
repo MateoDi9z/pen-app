@@ -400,11 +400,20 @@ archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de
 - **Izquierda: en esta Mac. Derecha: en el pendrive.** Cada proyecto es una tarjeta con logo,
   nombre y sus repos de ese lado. Un proyecto con repos repartidos aparece en las dos columnas, cada
   tarjeta con los suyos.
+- **Ordenar** abre una lista de proyectos activos para reordenar por arrastre o teclado.
+  «Listo» guarda una única prioridad en la configuración. Ambas columnas la respetan al mover repos
+  o desconectar discos; cancelar no cambia nada.
+- Si hay varios discos configurados, la columna derecha permite elegir uno. La izquierda muestra
+  todos los proyectos locales con el nombre de su disco. Cada traslado usa el disco del proyecto.
+  Las acciones que aún dependen del disco principal solo se ofrecen para ese disco ([#14](https://github.com/MateoDi9z/pen-app/issues/14)).
+- **Teclado:** `?` muestra los atajos. `⌘1` / `⌘2` enfocan las columnas; `J` / `K` recorren
+  sus tarjetas. `⌘⇧O` abre el orden, `⌘N` crea un proyecto y `⌘,` abre Ajustes. Tab recorre
+  los controles y Esc cierra el diálogo salvo la bienvenida obligatoria.
 - Cada repo: checkbox, rama del checkout de ese lado y estado. Si no se puede leer, se muestra
   la última rama conocida, identificada como tal; si nunca se pudo leer, no se inventa una.
   Las ramas se actualizan con los eventos y al enfocar la ventana, sin consultas periódicas.
   "Todos" marca todos. El botón de la tarjeta mueve los marcados (o
-  todos si no hay ninguno marcado) al otro lado.
+  todos si no hay ninguno marcado) al otro lado e indica cuántos se van a mover.
 - **Barra de actividad** abajo: operación actual con progreso (archivos, bytes, MB/s, tiempo
   restante, cancelar), cola, y panel de logs desplegable con la salida de la preparación.
 - Conflictos y `EnAmbos` se resuelven en un diálogo con la lista de archivos y las opciones de §8/§10.

@@ -22,7 +22,7 @@
   let error = $state('')
   let theme = $state(v.theme)
 
-  // se aplica al toque, sin esperar a Guardar (que se bloquea con repos en la Mac)
+  // se aplica al toque, sin esperar a Guardar (que se bloquea con repos prestados)
   async function changeTheme(t: Theme) {
     try {
       await setTheme(t)

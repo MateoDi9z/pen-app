@@ -101,6 +101,7 @@ pub fn run() {
             commands::retry_vault_op,
             commands::set_theme,
             commands::save_project,
+            commands::reorder_projects,
             commands::remove_project,
             commands::scan_project,
             commands::set_repos,

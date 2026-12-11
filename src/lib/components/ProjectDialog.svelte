@@ -11,6 +11,7 @@
   const view = store.view!
   const d = store.dialog
   const existing = d?.kind === 'project' && d.id ? view.projects.find((p) => p.id === d.id) : undefined
+  const disk = existing ? view.drives.find(d => d.id === existing.drive_id) : view.drive
   let id = $state<string | null>(existing?.id ?? null)
   let name = $state(existing?.name ?? '')
   let dir = $state(existing?.dir ?? '')
@@ -31,17 +32,17 @@
   let error = $state('')
   let busy = $state(false)
   let url = $state('')
-  let cloneMac = $state(view.drive.status !== 'connected')
+  let cloneMac = $state(disk?.status !== 'connected')
   let cloning = $state(false)
 
   async function pickDir() {
-    const p = await open({ directory: true, defaultPath: view.drive.root })
+    const p = await open({ directory: true, defaultPath: disk?.root ?? view.mac_root })
     if (typeof p !== 'string') return
-    const r = relativeFolder(p, view.drive.root) ?? relativeFolder(p, view.mac_root)
+    const r = (disk && relativeFolder(p, disk.root)) ?? relativeFolder(p, view.mac_root)
     if (r) {
       dir = r
       error = ''
-    } else error = `Elegiste ${p}: tiene que ser una carpeta adentro de ${view.drive.root} o de ${view.mac_root} — una subcarpeta, no la raíz misma.`
+    } else error = `Elegiste ${p}: tiene que ser una subcarpeta de ${disk ? `${disk.root} o de ` : ''}${view.mac_root}, no la raíz misma.`
   }
 
   async function pickLogo() {
@@ -121,6 +122,7 @@
   }
 
   async function cancel() {
+    if (busy) return
     // el proyecto creado solo para escanear no tiene repos: se puede quitar sin riesgo
     if (createdHere && id) await removeProject(id).catch(() => {})
     store.dialog = null
@@ -170,7 +172,7 @@
   <div class="field">
     <input type="text" placeholder="URL de git para clonar" aria-label="URL de git para clonar" bind:value={url} />
     <select aria-label="Dónde clonar" bind:value={cloneMac}>
-      <option value={false} disabled={view.drive.status !== 'connected'}>en el pendrive</option>
+      <option value={false} disabled={disk?.status !== 'connected'}>en {disk?.name ?? 'el pendrive'}</option>
       <option value={true}>en el equipo</option>
     </select>
     <button disabled={busy || !name.trim() || !dir.trim() || !url.trim()} onclick={clone}>{cloning ? 'Clonando…' : 'Clonar'}</button>
@@ -194,8 +196,8 @@
   {/each}
   {#if error}<p class="err">{error}</p>{/if}
   {#snippet footer()}
-    {#if existing}<button class="danger" onclick={remove}>Quitar proyecto</button><button disabled={busy} title="Mover el proyecto del pendrive a un ZIP en Vault" onclick={archive}>Archivar en Vault</button><span class="grow"></span>{/if}
-    <button onclick={cancel}>Cancelar</button>
+    {#if existing}<button class="danger" onclick={remove}>Quitar proyecto</button>{#if disk?.id === view.drive.id}<button disabled={busy || disk?.status !== 'connected'} title="Mover el proyecto del pendrive a un ZIP en Vault" onclick={archive}>Archivar en Vault</button>{/if}<span class="grow"></span>{/if}
+    <button disabled={busy} onclick={cancel}>Cancelar</button>
     <button class="primary" disabled={busy || !name.trim() || !dir.trim()} onclick={save}>Guardar</button>
   {/snippet}
 </Modal>

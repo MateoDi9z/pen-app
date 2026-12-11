@@ -2,23 +2,28 @@
   import { convertFileSrc } from '@tauri-apps/api/core'
   import { ask } from '@tauri-apps/plugin-dialog'
   import { untrack } from 'svelte'
-  import { archiveProject, cancelSetup, enqueue, openIn, reposSize, retrySetup, type ProjectView, type RepoView } from '../api'
+  import { archiveProject, cancelSetup, enqueue, openIn, reposSize, retrySetup, type DriveView, type ProjectView, type RepoView } from '../api'
   import { humanBytes } from '../format'
   import { keyOf, refresh, store } from '../store.svelte'
 
-  let { project, side, repos, disabled }: {
+  let { project, side, repos, disk }: {
     project: ProjectView
     side: 'mac' | 'drive'
     repos: RepoView[]
-    disabled: boolean
+    disk: DriveView | undefined
   } = $props()
 
+  const disabled = $derived(disk?.status !== 'connected')
+  const diskName = $derived(disk?.name ?? project.drive_id)
+  const unavailable = $derived(disk?.status === 'folder_missing' ? `Falta la carpeta de ${diskName}` : `Conectá ${diskName}`)
   const skey = $derived(`${side}:${project.id}`)
   const fits = (r: RepoView) => r.location === (side === 'mac' ? 'mac' : 'drive')
   const label = (r: RepoView) => r.name ?? r.path
   const eligible = $derived(repos.filter(fits).map((r) => r.path))
   const marked = $derived(store.selection[skey] ?? [])
-  const allMarked = $derived(eligible.length > 0 && eligible.every((p) => marked.includes(p)))
+  const picked = $derived(eligible.filter((p) => marked.includes(p)))
+  const allMarked = $derived(eligible.length > 0 && picked.length === eligible.length)
+  const moveCount = $derived(picked.length || eligible.length)
   const initials = $derived(project.name.trim().slice(0, 2).toUpperCase())
   const hue = $derived([...project.name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 0))
 
@@ -41,9 +46,12 @@
     store.selection[skey] = marked.includes(path) ? marked.filter((p) => p !== path) : [...marked, path]
   }
   const toggleAll = () => (store.selection[skey] = allMarked ? [] : [...eligible])
+  let allBox: HTMLInputElement | undefined
+  $effect(() => {
+    if (allBox) allBox.indeterminate = picked.length > 0 && !allMarked
+  })
 
   async function move() {
-    const picked = eligible.filter((p) => marked.includes(p))
     const paths = picked.length ? picked : eligible
     if (side === 'mac') {
       for (const r of repos.filter((r) => paths.includes(r.path))) {
@@ -92,10 +100,12 @@
       return { text: 'terminando…' }
     }
     if (store.queue.some((j) => j.kind !== 'clean' && keyOf(j.repo) === key)) return { text: 'en cola' }
+    if (r.location === 'both' && disabled) return { text: 'en los dos lados' }
     if (r.location === 'both')
       return { text: 'en los dos lados — elegir', action: () => (store.dialog = { kind: 'both', project: project.id, repo: r.path }) }
     if (r.location === 'missing') return { text: 'no encontrado' }
     const last = store.lastResult[key]
+    if (last?.type === 'conflicts' && disabled) return { text: 'conflictos pendientes' }
     if (last?.type === 'conflicts')
       return { text: 'conflictos — resolver', action: () => (store.dialog = { kind: 'conflicts', project: project.id, repo: r.path }) }
     if (last?.type === 'error') return { text: `falló: ${last.message}`, title: last.message }
@@ -129,6 +139,7 @@
       <span class="logo" style:background="hsl({hue} 45% 45%)">{initials}</span>
     {/if}
     <button class="link name" onclick={() => (store.dialog = { kind: 'project', id: project.id })}>{project.name}</button>
+    {#if side === 'mac' && (store.view?.drives.length ?? 0) > 1}<span class="muted">{diskName}</span>{/if}
     <span class="muted">{repos.length} {repos.length === 1 ? 'repo' : 'repos'}</span>
     {#if !(side === 'drive' && disabled)}
       <button class="pill" title="Lo que ocupa {side === 'mac' ? 'en el equipo' : 'en el pendrive'}, con dependencias y todo. Tocá para recalcular." onclick={measure}>
@@ -148,19 +159,19 @@
         {#if branch}
           <span class="pill branch" title="{branch.last_known ? 'Última rama conocida' : 'Rama'}: {branch.name}" aria-label="{branch.last_known ? 'Última rama conocida' : 'Rama'}: {branch.name}">{branch.last_known ? 'últ. ' : ''}{branch.name}</span>
         {/if}
-        {#if fits(r) && r.worktrees}
-          <button class="pill wts" title="Ver y borrar los worktrees" onclick={() => (store.dialog = { kind: 'worktrees', project: project.id, repo: r.path, mac: side === 'mac' })}>
+        {#if fits(r) && r.worktrees && (side === 'mac' || !disabled)}
+          <button class="pill wts" title="Ver y borrar los worktrees" aria-label="Ver y borrar los worktrees de {label(r)}" onclick={() => (store.dialog = { kind: 'worktrees', project: project.id, repo: r.path, mac: side === 'mac' })}>
             {r.worktrees} {r.worktrees === 1 ? 'worktree' : 'worktrees'}
           </button>
         {/if}
-        {#if side === 'drive' && fits(r) && r.path !== '.' && !disabled}
+        {#if side === 'drive' && fits(r) && r.path !== '.' && !disabled && disk?.id === store.view?.drive.id}
           <button class="link term" title="Archivar en Vault" aria-label="Archivar {label(r)} en Vault" onclick={() => archiveRepo(r)}>
             <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
               <path d="M1.5 2.5h13v3h-13zM2.5 5.5v8h11v-8M6 8.5h4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
             </svg>
           </button>
         {/if}
-        {#if fits(r) || r.location === 'both'}
+        {#if (fits(r) || r.location === 'both') && (side === 'mac' || !disabled)}
           <button
             class="link term"
             title="Abrir carpeta"
@@ -186,28 +197,28 @@
           </span>
         {/if}
         {#if st.action}
-          <button class="link" class:bad={st.prep?.failed} title={st.title} onclick={st.action}>{st.text}</button>
+          <button class="link" class:bad={st.prep?.failed} title={st.title} aria-label="{st.text} {label(r)}" onclick={st.action}>{st.text}</button>
         {:else}
           <span class="muted status" title={st.title}>{st.text}</span>
         {/if}
         {#if st.extra}
-          <button class="link extra" onclick={st.extra.action}>{st.extra.text}</button>
+          <button class="link extra" aria-label="{st.extra.text} {label(r)}" onclick={st.extra.action}>{st.extra.text}</button>
         {/if}
       </span>
     </div>
   {/each}
   <div class="foot">
     <label>
-      <input type="checkbox" disabled={!eligible.length} checked={allMarked} onchange={toggleAll} />
+      <input bind:this={allBox} type="checkbox" disabled={!eligible.length} checked={allMarked} onchange={toggleAll} />
       <span>Todos</span>
     </label>
     <button
       class="primary"
       disabled={disabled || !eligible.length}
-      title={disabled ? 'El pendrive no está conectado.' : !eligible.length ? 'No hay repos para mover.' : ''}
+      title={disabled ? unavailable : !eligible.length ? 'No hay repos para mover.' : ''}
       onclick={move}
     >
-      {side === 'mac' ? 'Devolver →' : '← Traer'}
+      {side === 'mac' ? 'Devolver' : 'Traer'} {moveCount} {moveCount === 1 ? 'repo' : 'repos'}{disabled ? ` · ${unavailable}` : ''}
     </button>
   </div>
 </article>

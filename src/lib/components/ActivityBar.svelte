@@ -43,11 +43,11 @@
           {#if a.eta !== null}· {eta(a.eta)}{/if}
         </span>
       {/if}
-      {#if !isVault(job)}<button class="link" onclick={() => api.cancelCurrent().catch(fail)} aria-label="Cancelar">✕</button>{/if}
+      {#if !isVault(job)}<button class="link" onclick={() => api.cancelCurrent().catch(fail)} aria-label="Cancelar {jobLabel(job)}">✕</button>{/if}
     {:else}
       <span class="muted">Sin actividad</span>
     {/if}
-    <button class="link logs" onclick={() => (store.logs.open = !store.logs.open)}>
+    <button class="link logs" aria-expanded={store.logs.open} aria-controls={store.logs.open ? 'panel-logs' : undefined} onclick={() => (store.logs.open = !store.logs.open)}>
       ver logs {store.logs.open ? '▴' : '▾'}
     </button>
   </div>
@@ -57,7 +57,7 @@
       {#each store.queue as j (j.id)}
         <span class="q">
           {queued(j)}
-          <button class="link" onclick={() => api.dequeue(j.id).catch(fail)} aria-label="Quitar de la cola">✕</button>
+          <button class="link" onclick={() => api.dequeue(j.id).catch(fail)} aria-label="Quitar {queued(j)} de la cola">✕</button>
         </span>
       {/each}
     </div>
