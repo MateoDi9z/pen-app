@@ -2,13 +2,13 @@
   import { ask } from '@tauri-apps/plugin-dialog'
   import { restoreProject, retryVaultOp } from '../api'
   import { humanBytes } from '../format'
-  import { isVault, refresh, store } from '../store.svelte'
+  import { isVault, refresh, store, vaultId } from '../store.svelte'
   import Modal from './Modal.svelte'
 
   const close = () => (store.dialog = null)
   let error = $state('')
   // en la cola o en curso: el botón no se puede volver a tocar
-  const queued = (id: string) => store.queue.some((j) => isVault(j) && j.repo.project === id)
+  const queued = (id: string) => store.queue.some((j) => isVault(j) && vaultId(j) === id)
 
   /** Encola y cierra: el trabajo sigue en la cola de abajo. */
   async function run(op: Promise<void>) {

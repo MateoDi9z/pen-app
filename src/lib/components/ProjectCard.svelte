@@ -2,7 +2,7 @@
   import { convertFileSrc } from '@tauri-apps/api/core'
   import { ask } from '@tauri-apps/plugin-dialog'
   import { untrack } from 'svelte'
-  import { cancelSetup, enqueue, openIn, reposSize, retrySetup, type ProjectView, type RepoView } from '../api'
+  import { archiveProject, cancelSetup, enqueue, openIn, reposSize, retrySetup, type ProjectView, type RepoView } from '../api'
   import { humanBytes } from '../format'
   import { keyOf, refresh, store } from '../store.svelte'
 
@@ -57,6 +57,17 @@
       store.selection[skey] = []
     } catch (e) {
       store.notices.push(String(e))
+    }
+    refresh()
+  }
+
+  async function archiveRepo(r: RepoView) {
+    const msg = `${label(r)} pasa del pendrive a un ZIP en Vault (sin las carpetas de dependencias que se regeneran). Cerrá lo que lo esté usando. Se puede restaurar desde Vault.`
+    if (!(await ask(msg, { title: 'Archivar repo en Vault', kind: 'warning', okLabel: 'Archivar', cancelLabel: 'Cancelar' }))) return
+    try {
+      await archiveProject(`${project.id}/${r.path}`)
+    } catch (e) {
+      fail(e)
     }
     refresh()
   }
@@ -140,6 +151,13 @@
         {#if fits(r) && r.worktrees}
           <button class="pill wts" title="Ver y borrar los worktrees" onclick={() => (store.dialog = { kind: 'worktrees', project: project.id, repo: r.path, mac: side === 'mac' })}>
             {r.worktrees} {r.worktrees === 1 ? 'worktree' : 'worktrees'}
+          </button>
+        {/if}
+        {#if side === 'drive' && fits(r) && r.path !== '.' && !disabled}
+          <button class="link term" title="Archivar en Vault" aria-label="Archivar {label(r)} en Vault" onclick={() => archiveRepo(r)}>
+            <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M1.5 2.5h13v3h-13zM2.5 5.5v8h11v-8M6 8.5h4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+            </svg>
           </button>
         {/if}
         {#if fits(r) || r.location === 'both'}

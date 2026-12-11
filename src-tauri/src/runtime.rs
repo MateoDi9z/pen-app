@@ -216,7 +216,7 @@ fn handle_inner(core: &Arc<Core>, message: &str) -> Result<String, String> {
         }
         let (p, r) = sh.config.projects.iter().flat_map(|p| p.repos.iter().map(move |r| (p, r)))
             .find(|(p, r)| repo_key(&p.id, &r.path) == id).ok_or("ID desconocido: consultá `pen list`.")?;
-        if sh.config.archived.contains(&p.id) { return Err("Ese proyecto está archivado en Vault; restauralo desde la app.".into()); }
+        if sh.config.is_archived(&p.id, &r.path) { return Err("Ese repo está archivado en Vault; restauralo desde la app.".into()); }
         let key = RepoKey { project: p.id.clone(), repo: r.path.clone() };
         let paths = sh.config.repo_paths(&p.id, &r.path).map_err(|e| e.to_string())?;
         drop(sh);

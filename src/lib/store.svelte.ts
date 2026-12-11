@@ -92,7 +92,9 @@ async function notify(job: JobInfo, result: JobResult) {
 }
 
 export const isVault = (j: JobInfo) => j.kind === 'archive' || j.kind === 'restore' || j.kind === 'vault_retry'
-export const jobLabel = (j: JobInfo) => (isVault(j) ? projectName(j.repo.project) : repoLabel(j.repo))
+/** Id de Vault de un job: el proyecto (`repo` vacío) o `proyecto/repo`. */
+export const vaultId = (j: JobInfo) => (j.repo.repo ? `${j.repo.project}/${j.repo.repo}` : j.repo.project)
+export const jobLabel = (j: JobInfo) => (isVault(j) && !j.repo.repo ? projectName(j.repo.project) : repoLabel(j.repo))
 
 let inFlight = false
 let again = false

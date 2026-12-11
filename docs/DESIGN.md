@@ -465,7 +465,13 @@ Cada escritura de reparación de worktrees tras migrar comprueba antes que el vo
 mismo (montaje y dispositivo); si falla, el intent se conserva y el próximo arranque lo reintenta.
 La elección del volumen en bienvenida todavía no está implementada.
 
-**Vault** (`penapp/vault/<id>.zip`, manual, un proyecto entero del pendrive):
+**Vault** (`penapp/vault/<id>.zip`, manual, un proyecto entero del pendrive o uno de sus repos):
+- El id de Vault es el del proyecto (`p`) o la clave del repo (`p/ruta`); en disco (ZIP y staging)
+  la `/` pasa a `~` (`p~ruta.zip`; los ids de proyecto son slugs sin `~`). `config.archived` guarda
+  los dos tipos de id. Un repo `.` o que contiene otros repos del proyecto no se archiva suelto (se
+  archiva el proyecto). Un repo archivado sale de la vista, de `reconcile`, de `pen list` y de
+  `pen bring`, pero sigue en la config (`set_repos` lo conserva aunque un escaneo no lo vea) para
+  poder restaurarlo. Se archiva con el ícono de caja de cada repo en la columna del pendrive.
 - *Archivar* exige: ningún repo **de ese proyecto** prestado ni con copia en la Mac (los de otros
   proyectos no importan; restaurar exige lo mismo),
   ningún worktree fuera del proyecto y ningún proceso con archivos abiertos ahí. Se crea el ZIP
@@ -499,7 +505,7 @@ La elección del volumen en bienvenida todavía no está implementada.
   ve en el modal, que se cierra si se encoló), corren de a uno y se ven en la barra de actividad (sin
   cancelar). El ZIP se arma sin el lock del estado: mientras el job está en la cola, los comandos que
   cambian la config de ese proyecto se niegan, y un job de Vault no convive en la cola con jobs de
-  los repos de su proyecto (ni al revés). Así un segundo click no relanza la operación.
+  lo que mueve (todo el proyecto o ese repo), ni al revés. Así un segundo click no relanza la operación.
 
 **Ir y volver no deja nada.** La foto y el log de un repo existen solo mientras está en la Mac: se
 borran juntos cuando deja de estarlo (devolver, "quedarme con la del pendrive", o si su copia

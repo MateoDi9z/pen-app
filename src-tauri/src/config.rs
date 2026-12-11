@@ -84,6 +84,12 @@ impl Default for Config {
 }
 
 impl Config {
+    /// El proyecto entero o ese repo está en Vault: `archived` guarda ids de proyecto (sin `/`) y
+    /// claves `proyecto/repo`.
+    pub fn is_archived(&self, project: &str, repo: &str) -> bool {
+        self.archived.contains(project) || self.archived.contains(&format!("{project}/{repo}"))
+    }
+
     /// Sin archivo: la config por defecto. JSON corrupto: error (no se pisa lo del usuario).
     pub fn load(data_dir: &Path) -> Result<Config> {
         Ok(fsutil::read_json(&data_dir.join("config.json"))?.unwrap_or_default())

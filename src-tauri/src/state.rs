@@ -141,6 +141,9 @@ pub fn reconcile(cfg: &Config, st: &mut State, data_dir: &Path, purge_staging: b
         for repo in &project.repos {
             let key = repo_key(&project.id, &repo.path);
             keep.insert(key.clone());
+            if cfg.archived.contains(&key) {
+                continue; // en Vault: se conserva el estado sin tocar nada
+            }
             let p = match cfg.repo_paths(&project.id, &repo.path) {
                 Ok(p) => p,
                 Err(e) => {
@@ -351,6 +354,13 @@ mod tests {
         // los logs de proyectos que ya no existen se van; el del repo prestado queda
         assert!(!f.data.join("logs/gone").exists() && !f.data.join("logs/viejo").exists());
         assert!(f.data.join("logs/p/r/setup.log").exists());
+    }
+    #[test] fn reconcile_ignores_archived_repos_and_keeps_their_state() {
+        let mut f = fx();
+        f.cfg.archived.insert(repo_key("p", "r"));
+        let mut st = st_with(Location::Drive);
+        assert!(reconcile(&f.cfg, &mut st, &f.data, false).is_empty());
+        assert_eq!(st.repos[&repo_key("p", "r")].pending_clean, vec!["x".to_string()]);
     }
     #[test] fn reconcile_ignores_archived_projects_and_keeps_their_state() {
         let mut f = fx();

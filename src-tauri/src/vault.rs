@@ -17,6 +17,12 @@ fn exists(p: &Path) -> Option<bool> {
     }
 }
 
+/// Nombre en Vault (ZIP y staging, sin extensión) de un id: `p` o, para un repo, `p~ruta~del~repo`.
+/// Los ids de proyecto son slugs sin `~`, así que no chocan.
+pub fn vault_file(id: &str) -> String {
+    id.replace('/', "~")
+}
+
 /// ZIP presente y carpeta ausente → archivado (por si el corte fue entre el ZIP y la config);
 /// sin ZIP y con carpeta → ya no está archivado. Solo toca la lista `archived`; devuelve si cambió.
 pub fn sync_archived(cfg: &mut Config) -> bool {
@@ -24,12 +30,17 @@ pub fn sync_archived(cfg: &mut Config) -> bool {
     for p in cfg.projects.clone() {
         let Some((workdir, vault)) = layout(cfg, &p.drive_id) else { continue };
         if p.id.contains('/') || check_rel(&p.id).is_err() || check_rel(&p.dir).is_err() { continue; }
-        let zip = exists(&vault.join(format!("{}.zip", p.id)));
-        let dir = exists(&workdir.join(&p.dir));
-        match (cfg.archived.contains(&p.id), zip, dir) {
-            (false, Some(true), Some(false)) => changed |= cfg.archived.insert(p.id.clone()),
-            (true, Some(false), Some(true)) => changed |= cfg.archived.remove(&p.id),
-            _ => {}
+        let mut ids = vec![(p.id.clone(), workdir.join(&p.dir))];
+        for r in p.repos.iter().filter(|r| r.path != "." && check_rel(&r.path).is_ok()) {
+            ids.push((format!("{}/{}", p.id, r.path), workdir.join(&p.dir).join(&r.path)));
+        }
+        for (id, dir) in ids {
+            let zip = exists(&vault.join(format!("{}.zip", vault_file(&id))));
+            match (cfg.archived.contains(&id), zip, exists(&dir)) {
+                (false, Some(true), Some(false)) => changed |= cfg.archived.insert(id),
+                (true, Some(false), Some(true)) => changed |= cfg.archived.remove(&id),
+                _ => {}
+            }
         }
     }
     changed
@@ -81,6 +92,23 @@ mod tests {
         fs::create_dir(root.join("penapp/workdir/P")).unwrap();
         assert!(!sync_archived(&mut c) && c.archived.contains("p"));
         fs::remove_file(root.join("penapp/vault/p.zip")).unwrap();
+        assert!(sync_archived(&mut c) && c.archived.is_empty());
+    }
+
+    #[test]
+    fn marks_and_unmarks_a_single_archived_repo() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("penapp/workdir/P")).unwrap();
+        fs::create_dir_all(root.join("penapp/vault")).unwrap();
+        let mut c = cfg(&root);
+        c.projects[0].repos = vec![crate::config::Repo { path: "web/app".into(), name: None, steps: vec![], steps_in_worktrees: false }];
+        assert_eq!(vault_file("p/web/app"), "p~web~app");
+        fs::write(root.join("penapp/vault/p~web~app.zip"), "zip").unwrap();
+        assert!(sync_archived(&mut c) && c.archived.contains("p/web/app") && !c.archived.contains("p"));
+        assert!(c.is_archived("p", "web/app") && !c.is_archived("p", "otro"));
+        fs::remove_file(root.join("penapp/vault/p~web~app.zip")).unwrap();
+        fs::create_dir_all(root.join("penapp/workdir/P/web/app")).unwrap();
         assert!(sync_archived(&mut c) && c.archived.is_empty());
     }
 

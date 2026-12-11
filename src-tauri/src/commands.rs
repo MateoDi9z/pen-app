@@ -113,9 +113,20 @@ pub struct VaultItem {
 fn vault_items(sh: &Shared) -> Vec<VaultItem> {
     let Some(drive) = sh.config.drives.first() else { return vec![] };
     let Some((_, vault)) = crate::vault::layout(&sh.config, &drive.id) else { return vec![] };
-    let name_of = |id: &str| sh.config.projects.iter().find(|p| p.id == id).map_or_else(|| id.to_string(), |p| p.name.clone());
+    // nombre en Vault → (id, nombre visible), para proyectos y repos sueltos
+    let mut known: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for p in &sh.config.projects {
+        for r in &p.repos {
+            let id = repo_key(&p.id, &r.path);
+            known.insert(crate::vault::vault_file(&id), (id, format!("{} / {}", p.name, r.name.as_deref().unwrap_or(&r.path))));
+        }
+        known.insert(p.id.clone(), (p.id.clone(), p.name.clone()));
+    }
     let mut items: BTreeMap<String, VaultItem> = BTreeMap::new();
-    let item = |id: &str| VaultItem { id: id.into(), name: name_of(id), size: 0, has_zip: false, pending: None, pending_path: None };
+    let item = |file: &str| {
+        let (id, name) = known.get(file).cloned().unwrap_or_else(|| (file.to_string(), file.to_string()));
+        VaultItem { id, name, size: 0, has_zip: false, pending: None, pending_path: None }
+    };
     for e in std::fs::read_dir(&vault).into_iter().flatten().flatten() {
         let Some(meta) = e.metadata().ok().filter(|m| m.is_file()) else { continue };
         let Some(id) = e.file_name().into_string().ok().and_then(|n| n.strip_suffix(".zip").filter(|i| !i.starts_with('.')).map(String::from)) else { continue };
@@ -149,6 +160,7 @@ fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec
             repos: p
                 .repos
                 .iter()
+                .filter(|r| !c.is_archived(&p.id, &r.path))
                 .map(|r| {
                     let key = repo_key(&p.id, &r.path);
                     let st = sh.state.repos.get(&key);
@@ -201,19 +213,19 @@ fn any_on_mac(sh: &Shared, project: Option<&str>) -> Option<String> {
     })
 }
 
-/// Ningún repo prestado ni con copia en la Mac. Con `project`, solo los de ese proyecto (Vault);
-/// sin él, toda la biblioteca (migrar).
-fn migration_preflight(sh: &Shared, project: Option<&str>) -> Result<(), String> {
-    let prefix = project.map(|id| repo_key(id, ""));
-    if sh.state.repos.iter().any(|(k, r)| prefix.as_ref().is_none_or(|pre| k.starts_with(pre.as_str())) && matches!(r.location, Location::Mac | Location::Both)) {
-        return Err(if project.is_some() {
-            "Hay repos de este proyecto prestados o con copias en ambos lados: resolvelos primero.".into()
+/// Ningún repo prestado ni con copia en la Mac. Con `scope` (id de Vault: `p` o `p/repo`), solo los
+/// de ese proyecto o ese repo; sin él, toda la biblioteca (migrar).
+fn migration_preflight(sh: &Shared, scope: Option<&str>) -> Result<(), String> {
+    let in_scope = |k: &str| scope.is_none_or(|id| if id.contains('/') { k == id } else { k.starts_with(&repo_key(id, "")) });
+    if sh.state.repos.iter().any(|(k, r)| in_scope(k) && matches!(r.location, Location::Mac | Location::Both)) {
+        return Err(if scope.is_some() {
+            "Hay repos prestados o con copias en ambos lados: resolvelos primero.".into()
         } else {
             "Hay repos prestados o con copias en ambos lados: resolvelos antes de migrar.".into()
         });
     }
-    for p in sh.config.projects.iter().filter(|p| project.is_none_or(|id| p.id == id)) {
-        for r in &p.repos {
+    for p in &sh.config.projects {
+        for r in p.repos.iter().filter(|r| in_scope(&repo_key(&p.id, &r.path))) {
             let paths = sh.config.repo_paths(&p.id, &r.path).map_err(s)?;
             if std::fs::symlink_metadata(&paths.mac).is_ok() {
                 return Err(format!("Hay una copia en la Mac: {}.", paths.mac.display()));
@@ -250,14 +262,26 @@ fn no_external_activity(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-struct VaultPaths { project: PathBuf, vault: PathBuf, archive: PathBuf }
+/// `project` es la carpeta que se archiva (el proyecto o uno de sus repos); `file`, su nombre en Vault.
+struct VaultPaths { project: PathBuf, vault: PathBuf, archive: PathBuf, file: String }
 
 fn vault_paths(sh: &Shared, id: &str) -> Result<VaultPaths, String> {
-    check_rel(id).map_err(s)?;
-    if id == "." || id.contains('/') {
+    // `id` es un proyecto (`p`) o uno de sus repos (`p/ruta`).
+    let (pid, repo) = match id.split_once('/') { Some((p, r)) => (p, Some(r)), None => (id, None) };
+    check_rel(pid).map_err(s)?;
+    if pid == "." {
         return Err("El identificador del proyecto no es válido para Vault.".into());
     }
-    let project = sh.config.projects.iter().find(|p| p.id == id).ok_or("No existe el proyecto.")?;
+    let project = sh.config.projects.iter().find(|p| p.id == pid).ok_or("No existe el proyecto.")?;
+    if let Some(r) = repo {
+        check_rel(r).map_err(s)?;
+        if r == "." || project.repos.iter().any(|x| x.path.starts_with(&format!("{r}/"))) {
+            return Err("Ese repo ocupa o contiene otros repos del proyecto: archivá el proyecto entero.".into());
+        }
+        if !project.repos.iter().any(|x| x.path == r) {
+            return Err("No existe el repo.".into());
+        }
+    }
     let drive = sh.config.drives.iter().find(|d| d.id == project.drive_id).ok_or("No existe el pendrive.")?;
     let root = &drive.root;
     let volume = crate::drive::volume_of(root).ok_or("El pendrive no está en /Volumes.")?;
@@ -267,7 +291,8 @@ fn vault_paths(sh: &Shared, id: &str) -> Result<VaultPaths, String> {
     let volume_fd = std::fs::File::open(&volume).map_err(s)?;
     crate::engine::migration::check_mount(&volume_fd, &volume).map_err(s)?;
     let mac = sh.config.mac_root.join(&project.dir);
-    match std::fs::symlink_metadata(&mac) {
+    // un repo suelto: su copia en la Mac ya la revisa `migration_preflight`
+    if repo.is_none() { match std::fs::symlink_metadata(&mac) {
         Ok(m) if m.is_dir() => {
             if std::fs::read_dir(&mac).map_err(s)?.next().transpose().map_err(s)?.is_some() {
                 return Err(format!("Hay archivos del proyecto en la Mac: {}.", mac.display()));
@@ -276,12 +301,14 @@ fn vault_paths(sh: &Shared, id: &str) -> Result<VaultPaths, String> {
         Ok(_) => return Err(format!("Hay una copia del proyecto en la Mac: {}.", mac.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("No pude comprobar {}: {e}", mac.display())),
-    }
+    } }
     check_rel(&project.dir).map_err(s)?;
     let path = root.join(&project.dir);
+    let path = repo.map_or_else(|| path.clone(), |r| join_rel(&path, r));
     guard(&path, root).map_err(s)?;
     let vault = volume.join("penapp/vault");
-    Ok(VaultPaths { project: path, archive: vault.join(format!("{id}.zip")), vault })
+    let file = crate::vault::vault_file(id);
+    Ok(VaultPaths { project: path, archive: vault.join(format!("{file}.zip")), vault, file })
 }
 
 fn vault_common(sh: &Shared, id: &str) -> Result<(), String> {
@@ -291,9 +318,9 @@ fn vault_common(sh: &Shared, id: &str) -> Result<(), String> {
 
 /// Tras un archivado confirmado: libera el árbol verificado (si falla solo avisa, el ZIP ya está),
 /// marca el proyecto como archivado y lo saca de la biblioteca.
-fn finish_archive(sink: &dyn Sink, sh: &mut Shared, id: &str, verified: &Path) -> Result<(), String> {
-    if let Err(e) = crate::engine::vault::purge_verified(verified, id) {
-        sink.emit(Event::Notice { message: format!("Archivado, pero no pude liberar el espacio de {}: {e}. Se purga al reiniciar con el pendrive.", verified.join(id).display()) });
+fn finish_archive(sink: &dyn Sink, sh: &mut Shared, id: &str, verified: &Path, file: &str) -> Result<(), String> {
+    if let Err(e) = crate::engine::vault::purge_verified(verified, file) {
+        sink.emit(Event::Notice { message: format!("Archivado, pero no pude liberar el espacio de {}: {e}. Se purga al reiniciar con el pendrive.", verified.join(file).display()) });
     }
     sh.config.archived.insert(id.into());
     sh.config.save(&sh.data_dir).map_err(|e| format!("Archivado, pero no pude guardar la config ({e}); se corrige al reiniciar."))?;
@@ -324,8 +351,9 @@ fn vault_job(m: &Mutex<Shared>, id: &str) -> Result<VaultJob, String> {
 }
 
 fn restore_unlocked(m: &Mutex<Shared>, sink: &dyn Sink, j: &VaultJob, id: &str) -> Result<(), String> {
-    no_vault_pending(&j.pending, id, &["archivar"])?;
-    crate::engine::vault::restore_project(&j.paths.archive, &j.paths.project, &j.pending.join(format!("{id}.restaurar"))).map_err(s)?;
+    let f = &j.paths.file;
+    no_vault_pending(&j.pending, f, &["archivar"])?;
+    crate::engine::vault::restore_project(&j.paths.archive, &j.paths.project, &j.pending.join(format!("{f}.restaurar"))).map_err(s)?;
     let mut sh = lock(m);
     if sh.config.archived.remove(id) {
         sh.config.save(&sh.data_dir).map_err(|e| format!("Restaurado, pero no pude guardar la config ({e}); se corrige al reiniciar."))?;
@@ -337,25 +365,26 @@ fn restore_unlocked(m: &Mutex<Shared>, sink: &dyn Sink, j: &VaultJob, id: &str) 
 /// config de ese proyecto se niegan (`transfer_in_queue`), así que el ZIP se arma sin el lock.
 pub fn run_vault_job(m: &Mutex<Shared>, sink: &dyn Sink, kind: &JobKind, id: &str) -> Result<(), String> {
     let j = vault_job(m, id)?;
-    let cut = j.pending.join(format!("{id}.archivar"));
+    let f = j.paths.file.as_str();
+    let cut = j.pending.join(format!("{f}.archivar"));
     match kind {
         JobKind::Archive => {
             no_external_activity(&j.paths.project)?;
-            no_vault_pending(&j.pending, id, &["archivar", "restaurar"])?;
-            crate::engine::vault::archive_project_checked(&j.paths.project, &j.paths.archive, &cut, &j.verified.join(id), &j.ex, &archive_check).map_err(s)?;
-            finish_archive(sink, &mut lock(m), id, &j.verified)
+            no_vault_pending(&j.pending, f, &["archivar", "restaurar"])?;
+            crate::engine::vault::archive_project_checked(&j.paths.project, &j.paths.archive, &cut, &j.verified.join(f), &j.ex, &archive_check).map_err(s)?;
+            finish_archive(sink, &mut lock(m), id, &j.verified, f)
         }
         JobKind::Restore => restore_unlocked(m, sink, &j, id),
         // Reanuda una operación cortada: un archivado se completa o vuelve al workdir; una restauración se retoma.
         _ if std::fs::symlink_metadata(&cut).is_ok() => {
-            crate::engine::vault::resume_archive(&j.paths.project, &j.paths.archive, &cut, &j.verified.join(id), &j.ex, &archive_check).map_err(s)?;
+            crate::engine::vault::resume_archive(&j.paths.project, &j.paths.archive, &cut, &j.verified.join(f), &j.ex, &archive_check).map_err(s)?;
             let mut sh = lock(m);
             if j.paths.archive.is_file() && std::fs::symlink_metadata(&j.paths.project).is_err() {
-                return finish_archive(sink, &mut sh, id, &j.verified);
+                return finish_archive(sink, &mut sh, id, &j.verified, f);
             }
             resync(sink, &mut sh)
         }
-        _ if std::fs::symlink_metadata(j.pending.join(format!("{id}.restaurar"))).is_ok() || j.paths.archive.is_file() => restore_unlocked(m, sink, &j, id),
+        _ if std::fs::symlink_metadata(j.pending.join(format!("{f}.restaurar"))).is_ok() || j.paths.archive.is_file() => restore_unlocked(m, sink, &j, id),
         _ => Err("No hay ninguna operación pendiente de este proyecto.".into()),
     }
 }
@@ -367,7 +396,8 @@ fn enqueue_vault(c: &Core, kind: JobKind, id: String) -> Result<(), String> {
         vault_common(&sh, &id)?;
         vault_paths(&sh, &id)?;
     }
-    c.worker.enqueue(kind, RepoKey { project: id, repo: String::new() }).map(|_| ())
+    let (project, repo) = id.split_once('/').map_or((id.as_str(), ""), |(p, r)| (p, r));
+    c.worker.enqueue(kind, RepoKey { project: project.into(), repo: repo.into() }).map(|_| ())
 }
 
 fn is_mountpoint(path: &Path) -> Result<bool, String> {
@@ -598,7 +628,10 @@ pub fn do_set_repos(sh: &mut Shared, queue: &[JobInfo], id: &str, repos: Vec<Rep
         return Err(busy_err());
     }
     let mut seen = std::collections::HashSet::new();
-    let repos: Vec<Repo> = repos.into_iter().filter(|r| seen.insert(r.path.clone()))
+    // Los repos en Vault no tienen carpeta (un escaneo no los ve): se conservan para poder restaurarlos.
+    let archived = sh.config.projects.iter().find(|p| p.id == id).into_iter()
+        .flat_map(|p| p.repos.iter().filter(|r| sh.config.archived.contains(&repo_key(id, &r.path))).cloned());
+    let repos: Vec<Repo> = repos.into_iter().chain(archived.collect::<Vec<_>>()).filter(|r| seen.insert(r.path.clone()))
         .map(|r| Repo { name: r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(Into::into), ..r })
         .collect();
     for r in &repos {
@@ -819,7 +852,7 @@ pub async fn get_view(core: Cx<'_>) -> Result<View, String> {
         let config = lock(&c.shared).config.clone();
         let mut results = Vec::new();
         for p in config.projects.iter().filter(|p| !config.archived.contains(&p.id)) {
-            for r in &p.repos {
+            for r in p.repos.iter().filter(|r| !config.is_archived(&p.id, &r.path)) {
                 if let Ok(paths) = config.repo_paths(&p.id, &r.path) {
                     let mac = crate::engine::git::branch(&paths.mac, || c.setup.shell_path()).map_err(|_| ());
                     let drive = if paths.drive_root.is_dir() {
@@ -1421,8 +1454,10 @@ mod tests {
         assert!(migration_preflight(&sh, Some("p")).is_err());
         sh.state.repos.get_mut("p/r").unwrap().location = Location::Mac;
         assert!(migration_preflight(&sh, None).is_err());
-        // Vault solo mira su proyecto: un repo prestado de otro no lo frena.
+        // Vault solo mira su proyecto o su repo: un repo prestado de otro no lo frena.
         assert!(migration_preflight(&sh, Some("otro")).is_ok());
+        assert!(migration_preflight(&sh, Some("p/r")).is_err());
+        assert!(migration_preflight(&sh, Some("p/otro")).is_ok());
     }
 
     #[test]
@@ -1520,6 +1555,15 @@ mod tests {
         assert_eq!(sh.config.projects[0].repos.len(), 2);
         assert!(do_set_repos(&mut sh, &[], "p", vec![r("../x")]).is_err());
         assert!(do_remove_project(&mut sh, &[], "p").is_err());
+    }
+    #[test] fn set_repos_keeps_archived_repos() {
+        let f = fx(Some(Location::Drive));
+        let mut sh = f.m.lock().unwrap();
+        sh.config.archived.insert(repo_key("p", "r"));
+        let r = |p: &str| Repo { path: p.into(), name: None, steps: vec![], steps_in_worktrees: false };
+        do_set_repos(&mut sh, &[], "p", vec![r("s")]).unwrap();
+        let paths: Vec<_> = sh.config.projects[0].repos.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, ["s", "r"]);
     }
     #[test] fn resolve_both_keep_drive_requires_drive_copy() {
         let f = fx(Some(Location::Both));

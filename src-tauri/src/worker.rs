@@ -186,9 +186,12 @@ impl Inner {
 
     fn enqueue(&self, kind: JobKind, repo: RepoKey, waiter: Option<Sender<(JobResult, Vec<String>)>>) -> std::result::Result<u64, String> {
         let mut q = self.lock_q();
-        // Un job de Vault mueve el proyecto entero: no convive con jobs de sus repos (ni al revés).
-        if q.list().iter().any(|j| j.repo.project == repo.project && is_vault(&j.kind) != is_vault(&kind)) {
-            return Err("Ese proyecto tiene otro trabajo en la cola: esperá a que termine.".into());
+        // Un job de Vault (de un proyecto, `repo` vacío, o de un repo) no convive con jobs de lo que
+        // mueve, ni al revés.
+        let clash = |j: &JobInfo| j.repo.project == repo.project && is_vault(&j.kind) != is_vault(&kind)
+            && (j.repo.repo.is_empty() || repo.repo.is_empty() || j.repo.repo == repo.repo);
+        if q.list().iter().any(clash) {
+            return Err("Hay otro trabajo en la cola para eso: esperá a que termine.".into());
         }
         if is_transfer(&kind) {
             let same = |j: &JobInfo| is_transfer(&j.kind) && j.repo == repo;
@@ -294,7 +297,8 @@ impl Inner {
     fn run_job(&self, job: &JobInfo, cancel: &Cancel, cli: bool) -> JobResult {
         let err = |m: String| JobResult::Error { message: m };
         if is_vault(&job.kind) {
-            return match crate::commands::run_vault_job(&self.shared, &*self.sink, &job.kind, &job.repo.project) {
+            let id = if job.repo.repo.is_empty() { job.repo.project.clone() } else { repo_key(&job.repo.project, &job.repo.repo) };
+            return match crate::commands::run_vault_job(&self.shared, &*self.sink, &job.kind, &id) {
                 Ok(()) => JobResult::Ok,
                 Err(m) => err(m),
             };
@@ -528,6 +532,22 @@ mod tests {
         assert!(matches!(finished(&t.sink)[0].1, JobResult::Error { .. }));
         assert!(t.drive.join("core/a.txt").exists());
         t.worker.enqueue(JobKind::Bring, key("core")).unwrap();
+    }
+
+    #[test]
+    fn repo_vault_job_blocks_only_its_repo() {
+        let t = setup(&["core", "web"]);
+        let held = t.shared.lock().unwrap();
+        t.worker.enqueue(JobKind::Archive, key("core")).unwrap();
+        assert!(t.worker.enqueue(JobKind::Bring, key("core")).is_err());
+        t.worker.enqueue(JobKind::Bring, key("web")).unwrap(); // otro repo del proyecto sigue libre
+        // el del proyecto entero choca con el traslado de web
+        assert!(t.worker.enqueue(JobKind::Archive, RepoKey { project: "p".into(), repo: String::new() }).is_err());
+        drop(held);
+        wait_finished(&t.sink, 2);
+        let done = finished(&t.sink);
+        assert!(matches!(done[0].1, JobResult::Error { .. }));
+        assert!(t.drive.join("core/a.txt").exists());
     }
 
     #[test]
