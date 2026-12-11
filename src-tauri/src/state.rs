@@ -121,6 +121,15 @@ pub fn decide(stored: Option<Location>, mac_exists: bool, drive_exists: Option<b
 /// `purge_staging` solo en el arranque: un montaje durante un traer no debe borrar su staging.
 pub fn reconcile(cfg: &Config, st: &mut State, data_dir: &Path, purge_staging: bool) -> Vec<String> {
     let mut warns = Vec::new();
+    let staging = cfg.mac_root.join(".penapp");
+    let has_residue = ["rescate", "trash"].iter().any(|dir| {
+        match std::fs::read_dir(staging.join(dir)) {
+            Ok(entries) => entries.into_iter().any(|entry| {
+                entry.map(|e| *dir != "trash" || e.file_name() != "verified").unwrap_or(true)
+            }),
+            Err(e) => e.kind() != io::ErrorKind::NotFound,
+        }
+    });
     let mut keep = std::collections::BTreeSet::new();
     for project in &cfg.projects {
         let drive_connected = cfg.drives.iter().find(|d| d.id == project.drive_id).is_some_and(|d| d.root.is_dir());
@@ -136,6 +145,10 @@ pub fn reconcile(cfg: &Config, st: &mut State, data_dir: &Path, purge_staging: b
             };
             let stored = st.repos.get(&key);
             let stored_loc = stored.map(|r| r.location);
+            if has_residue && stored_loc == Some(Location::Mac) && !p.mac.exists() {
+                warns.push(format!("{} / {}: hay copias de recuperación en {}; revisalas antes de continuar.", project.name, repo.path, staging.display()));
+                continue;
+            }
             let drive_exists = drive_connected.then(|| p.drive.exists());
             let (loc, aviso) = decide(stored_loc, p.mac.exists(), drive_exists);
             if let Some(a) = aviso {
@@ -163,8 +176,8 @@ pub fn reconcile(cfg: &Config, st: &mut State, data_dir: &Path, purge_staging: b
             }
         }
     }
-    // Logs de proyectos que ya no están en la config.
-    if purge_staging {
+    // Logs de proyectos que ya no están en la config; con residuos de recuperación se conservan.
+    if purge_staging && !has_residue {
         let logs = data_dir.join("logs");
         for e in std::fs::read_dir(&logs).into_iter().flatten().flatten() {
             if !cfg.projects.iter().any(|p| *p.id == *e.file_name()) {
@@ -176,7 +189,7 @@ pub fn reconcile(cfg: &Config, st: &mut State, data_dir: &Path, purge_staging: b
     }
     if purge_staging && !cfg.drives.is_empty() && cfg.drives.iter().all(|d| d.root.is_dir()) {
         let staging = cfg.mac_root.join(".penapp");
-        for sub in ["incoming", "trash"] {
+        for sub in ["incoming", "trash/verified"] {
             if let Err(e) = purge_dir_contents(&staging.join(sub), &cfg.mac_root) {
                 warns.push(e.to_string());
             }
@@ -334,6 +347,16 @@ mod tests {
         assert!(!f.data.join("logs/gone").exists() && !f.data.join("logs/viejo").exists());
         assert!(f.data.join("logs/p/r/setup.log").exists());
     }
+    #[test] fn reconcile_keeps_orphan_logs_when_rescue_has_residue() {
+        let f = fx();
+        for log in ["logs/viejo/z/setup.log", "logs/p/r/setup.log"] {
+            fs::create_dir_all(f.data.join(log).parent().unwrap()).unwrap();
+            fs::write(f.data.join(log), "x").unwrap();
+        }
+        fs::create_dir_all(f.mac.join(".penapp/rescate/copia")).unwrap();
+        reconcile(&f.cfg, &mut State::default(), &f.data, true);
+        assert!(f.data.join("logs/viejo/z/setup.log").exists() && f.data.join("logs/p/r/setup.log").exists());
+    }
     #[test] fn reconcile_without_purge_keeps_staging() {
         let f = fx();
         let inc = f.mac.join(".penapp/incoming");
@@ -348,13 +371,15 @@ mod tests {
         let inc = f.mac.join(".penapp/incoming");
         fs::create_dir_all(inc.join("x")).unwrap();
         fs::create_dir_all(f.mac.join(".penapp/trash/y")).unwrap();
+        fs::create_dir_all(f.mac.join(".penapp/trash/verified/z")).unwrap();
         reconcile(&f.cfg, &mut State::default(), &f.data, true);
         assert!(inc.join("x").exists());
         f.cfg.drives[0].root = real_drive;
         reconcile(&f.cfg, &mut State::default(), &f.data, true);
         assert!(inc.is_dir() && fs::read_dir(&inc).unwrap().count() == 0);
         let tr = f.mac.join(".penapp/trash");
-        assert!(tr.is_dir() && fs::read_dir(&tr).unwrap().count() == 0);
+        assert!(tr.join("y").is_dir());
+        assert_eq!(fs::read_dir(tr.join("verified")).unwrap().count(), 0);
         let _: &Path = &tr;
     }
 }

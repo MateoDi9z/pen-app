@@ -174,14 +174,17 @@ pub fn give_back(
     // Liberar la Mac: primero se mueve M (ya nadie puede escribir por su ruta) y recién ahí se
     // confirma que la copia movida sigue igual a `m2`; si no, vuelve a su lugar.
     guard(&p.mac, &p.mac_root)?;
-    let trash = p.mac_root.join(".penapp/trash");
-    fs::create_dir_all(&trash).at(&trash)?;
-    let moved = trash.join(unique_name());
+    let rescue = private_dir(&p.mac_root, &[".penapp", "rescate"]).at(&p.mac_root)?;
+    let moved = rescue.join(unique_name());
     emit(progress, Phase::Finishing);
     fs::rename(&p.mac, &moved).at(&moved)?;
     let changed = changed_since(&moved, &m2, ex);
     if !changed.is_empty() {
         return Err(failed_release(p, &moved, changed));
+    }
+    if let Err(e) = private_dir(&p.mac_root, &[".penapp", "trash", "verified"])
+        .and_then(|trash| fs::rename(&moved, trash.join(unique_name()))) {
+        return Err(failed_release(p, &moved, vec![format!("No pude guardar la copia verificada en la papelera: {e}")]));
     }
 
     // Los worktrees del pendrive tienen que apuntar al .git del pendrive.
@@ -266,10 +269,25 @@ fn failed_release(p: &RepoPaths, moved: &Path, mut diff: Vec<String>) -> EngineE
 
 /// Mueve `from` a `mac_root/.penapp/rescate/<único>`, que nada borra solo.
 fn to_rescue(p: &RepoPaths, from: &Path) -> std::io::Result<std::path::PathBuf> {
-    let dst = p.mac_root.join(".penapp/rescate").join(unique_name());
-    dst.parent().map_or(Ok(()), fs::create_dir_all)?;
+    let dst = private_dir(&p.mac_root, &[".penapp", "rescate"])?.join(unique_name());
     fs::rename(from, &dst)?;
     Ok(dst)
+}
+
+fn private_dir(root: &Path, components: &[&str]) -> std::io::Result<std::path::PathBuf> {
+    let mut path = root.to_path_buf();
+    for component in components {
+        path.push(component);
+        match fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        if !fs::symlink_metadata(&path)?.is_dir() {
+            return Err(std::io::Error::other(format!("{} no es una carpeta segura", path.display())));
+        }
+    }
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -381,6 +399,32 @@ mod tests {
         assert!(!e.paths.drive.join("notas.txt").exists() && e.paths.drive.join("nuevo.rs").exists());
         assert!(!e.paths.mac.exists());
         assert_eq!(fs::read_dir(e.paths.mac_root.join(".penapp/trash")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failure_to_move_verified_copy_to_trash_restores_mac() {
+        let (e, base) = lent(&[("a.txt", "original")]);
+        let trash = e.paths.mac_root.join(".penapp/trash");
+        fs::create_dir_all(&trash).unwrap();
+        fs::write(trash.join("verified"), "obstáculo").unwrap();
+        write(&e.paths.mac, "a.txt", "editado");
+        assert!(run(&e, &base, ConflictPolicy::Stop).is_err());
+        assert_eq!(fs::read_to_string(e.paths.mac.join("a.txt")).unwrap(), "editado");
+        assert_eq!(fs::read_to_string(trash.join("verified")).unwrap(), "obstáculo");
+    }
+
+    #[test]
+    fn return_refuses_rescue_symlink_outside_mac_root() {
+        use std::os::unix::fs::symlink;
+        let (e, base) = lent(&[("a.txt", "original")]);
+        let penapp = e.paths.mac_root.join(".penapp");
+        let outside = e.paths.drive_root.join("fuera");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&penapp).unwrap();
+        symlink(&outside, penapp.join("rescate")).unwrap();
+        assert!(run(&e, &base, ConflictPolicy::Stop).is_err());
+        assert_eq!(fs::read_to_string(e.paths.mac.join("a.txt")).unwrap(), "original");
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
     }
 
     #[test]

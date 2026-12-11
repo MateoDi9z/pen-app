@@ -22,6 +22,7 @@ const LOG_TAIL: usize = 200 * 1024;
 
 /// Todo lo que los comandos y el watcher comparten; se administra como `Arc<Core>`.
 pub struct Core {
+    pub admission: Mutex<()>,
     pub shared: Arc<Mutex<Shared>>,
     pub worker: Worker,
     pub setup: Arc<SetupQueue>,
@@ -510,6 +511,7 @@ pub fn do_read_log(data_dir: &Path, project: &str, repo: &str) -> Result<String,
 
 /// Cambió algo en `/Volumes`: reconciliar, avisar a la UI y limpiar lo pendiente si el pendrive volvió.
 pub fn on_volumes_changed(core: &Core) {
+    let _gate = core.admission.lock().unwrap_or_else(|e| e.into_inner());
     let (warns, clean, connected) = {
         let mut guard_sh = lock(&core.shared);
         let sh = &mut *guard_sh;
@@ -608,6 +610,7 @@ pub async fn get_view(core: Cx<'_>) -> Result<View, String> {
 #[tauri::command]
 pub async fn save_settings(core: Cx<'_>, mac_root: String, drive_name: String, drive_root: String, excludes: Excludes) -> Result<(), String> {
     blocking(core, move |c| {
+        let _gate = c.admission.lock().unwrap_or_else(|e| e.into_inner());
         let w = do_save_settings(&mut lock(&c.shared), &c.worker.queue(), mac_root, drive_name, drive_root, excludes)?;
         notify_repos(c, w);
         c.sink.emit(Event::DriveChanged);
@@ -642,6 +645,7 @@ pub async fn set_theme(core: Cx<'_>, window: tauri::Window, theme: Theme) -> Res
 #[tauri::command]
 pub async fn save_project(core: Cx<'_>, id: Option<String>, name: String, dir: String, logo_src: Option<String>) -> Result<String, String> {
     blocking(core, move |c| {
+        let _gate = c.admission.lock().unwrap_or_else(|e| e.into_inner());
         let id = do_save_project(&mut lock(&c.shared), &c.worker.queue(), id, name, dir, logo_src)?;
         notify_repos(c, vec![]);
         Ok(id)
@@ -652,6 +656,7 @@ pub async fn save_project(core: Cx<'_>, id: Option<String>, name: String, dir: S
 #[tauri::command]
 pub async fn remove_project(core: Cx<'_>, id: String) -> Result<(), String> {
     blocking(core, move |c| {
+        let _gate = c.admission.lock().unwrap_or_else(|e| e.into_inner());
         let w = do_remove_project(&mut lock(&c.shared), &c.worker.queue(), &id)?;
         notify_repos(c, w);
         Ok(())
@@ -671,6 +676,7 @@ pub async fn scan_project(core: Cx<'_>, id: String) -> Result<Vec<ScanItem>, Str
 #[tauri::command]
 pub async fn set_repos(core: Cx<'_>, id: String, repos: Vec<Repo>) -> Result<(), String> {
     blocking(core, move |c| {
+        let _gate = c.admission.lock().unwrap_or_else(|e| e.into_inner());
         let w = do_set_repos(&mut lock(&c.shared), &c.worker.queue(), &id, repos)?;
         notify_repos(c, w);
         Ok(())
@@ -694,6 +700,7 @@ pub async fn suggest_steps(core: Cx<'_>, id: String, repo: String) -> Result<Vec
 #[tauri::command]
 pub async fn enqueue(core: Cx<'_>, kind: JobKind, project: String, repos: Vec<String>) -> Result<Vec<u64>, String> {
     blocking(core, move |c| {
+        let _gate = c.admission.lock().unwrap_or_else(|e| e.into_inner());
         let mut ids = vec![];
         for repo in repos {
             match c.worker.enqueue(kind.clone(), RepoKey { project: project.clone(), repo: repo.clone() }) {
@@ -727,6 +734,7 @@ pub async fn dequeue(core: Cx<'_>, id: u64) -> Result<(), String> {
 #[tauri::command]
 pub async fn resolve_both(core: Cx<'_>, project: String, repo: String, keep_mac: bool) -> Result<(), String> {
     blocking(core, move |c| {
+        let _gate = c.admission.lock().unwrap_or_else(|e| e.into_inner());
         let clean = do_resolve_both(&c.shared, &c.worker.queue(), &project, &repo, keep_mac)?;
         if let Some(k) = clean {
             let _ = c.worker.enqueue(JobKind::Clean, k);
@@ -754,8 +762,7 @@ pub async fn retry_setup(core: Cx<'_>, project: String, repo: String) -> Result<
         };
         let snap = walk(&p.mac, &ex, &Cancel::default()).map_err(s)?.snapshot;
         let wts = linked_worktrees(&p.mac, &snap).map_err(s)?;
-        no_transfer(&c.worker.queue(), &key)?; // de nuevo: el recorrido pudo tardar
-        c.setup.enqueue(key, expand_steps(&p.mac, &r.steps, r.steps_in_worktrees, &wts));
+        c.worker.enqueue_setup(key, expand_steps(&p.mac, &r.steps, r.steps_in_worktrees, &wts))?;
         Ok(())
     })
     .await
