@@ -81,3 +81,8 @@ Los paquetes npm `@tauri-apps/*` tienen que coincidir en major.minor con los cra
 
 - Commits sin atribución a IA (nada de `Co-Authored-By: Claude` ni similares).
 - Los commits van firmados con GPG (`commit.gpgsign` está activado).
+<!-- PENAPP:BEGIN -->
+## PENAPP
+
+Consultá `pen --help` y `pen list` para encontrar proyectos. Nunca trabajes directamente en el pendrive: trabajá en la copia de la Mac. Pedí permiso al usuario antes de devolver un proyecto. Ante errores o conflictos, no borres ni sobrescribas copias; consultá al usuario.
+<!-- PENAPP:END -->
