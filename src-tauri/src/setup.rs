@@ -177,10 +177,9 @@ pub fn run_step(
             while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            if matches!(child.try_wait(), Ok(None)) {
-                kill_group(pid, libc::SIGKILL);
-                let _ = child.wait();
-            }
+            // El shell puede haber salido mientras sus hijos siguen en el grupo.
+            kill_group(pid, libc::SIGKILL);
+            let _ = child.wait();
             return Err("Cancelado".into());
         }
         match child.try_wait() {
@@ -487,6 +486,30 @@ mod tests {
         let (r, _, _) = run("sleep 30 & sleep 30; wait", &cancel);
         assert_eq!(r, Err("Cancelado".to_string()));
         assert!(t0.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn cancel_also_kills_child_that_ignores_term() {
+        let t = tempfile::tempdir().unwrap();
+        let marker = t.path().join("child-finished");
+        let ready = t.path().join("ready");
+        let cancel = Cancel::default();
+        let c = cancel.clone();
+        let ready2 = ready.clone();
+        let canceller = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready2.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            c.cancel();
+        });
+        let mut log = File::create(t.path().join("log")).unwrap();
+        let cmd = format!("(trap '' TERM; touch '{}'; sleep 2; touch '{}') & wait", ready.display(), marker.display());
+        assert_eq!(run_step(t.path(), &cmd, &path_env(), &mut log, &mut |_| {}, &cancel), Err("Cancelado".into()));
+        canceller.join().unwrap();
+        assert!(ready.exists());
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!marker.exists(), "el proceso hijo sobrevivió a la cancelación");
     }
 
     #[test]
