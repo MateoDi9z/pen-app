@@ -58,10 +58,9 @@
 
 ## Pendiente fuera de macOS
 
-- [ ] Correr `cargo test` y la app en Windows (x64 y ARM64) y Linux (x64 y ARM64): lo hace CI
-  (`packages.yml`). Desde macOS solo se verificó `cargo clippy --all-targets -D warnings` para
-  `x86_64-pc-windows-msvc` y `aarch64-unknown-linux-gnu`.
+- [x] `cargo test`, clippy y empaquetado en Windows y Linux (x64 y ARM64): verdes en CI (`packages.yml`).
+- [ ] Abrir la app (GUI) en Windows y Linux.
 - [ ] Probar montaje, expulsión y desconexión a mitad de traslado con un USB físico de pruebas
   en cada sistema.
-- [ ] Generar el par de claves del updater (`bun tauri signer generate`), cargar
+- [x] Generar el par de claves del updater (`bun tauri signer generate`), cargar
   `TAURI_SIGNING_PRIVATE_KEY`/`_PASSWORD` como secrets y `TAURI_SIGNING_PUBLIC_KEY` como variable.

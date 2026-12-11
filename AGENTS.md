@@ -19,9 +19,9 @@ en el mismo cambio.
 v1 implementada (rama `feat/v1`): motor, cola de transferencias, preparación, detección del
 pendrive y UI. Falta la prueba manual con la app abierta (desenchufar a mitad, conflictos reales).
 
-Multiplataforma (rama `feat/soporte-multiplataforma`): código para Windows y Linux implementado;
-compila con clippy para ambos y los tests pasan en macOS. Falta correr la suite y la app en
-Windows y Linux reales (CI) y probar con un USB físico de pruebas.
+Multiplataforma (rama `feat/soporte-multiplataforma`): clippy, tests y empaquetado pasan en CI en
+macOS, Windows y Linux (x86-64 y ARM64). Falta abrir la app en Windows y Linux y probar con un USB
+físico de pruebas.
 
 ## Stack
 
