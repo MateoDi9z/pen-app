@@ -12,7 +12,7 @@ export type SetupStatus =
   | { type: 'done' }
   | { type: 'failed'; message: string; step: number; total: number }
 export type RepoKey = { project: string; repo: string }
-export type JobKind = 'bring' | 'clean' | { return: { use_mac: boolean } }
+export type JobKind = 'bring' | 'clean' | 'archive' | 'restore' | 'vault_retry' | { return: { use_mac: boolean } }
 export type JobInfo = { id: number; kind: JobKind; repo: RepoKey }
 export type Phase = 'scanning' | 'copying' | 'verifying' | 'finishing' | 'cleaning' | 'deleting'
 export type Progress = {
@@ -122,6 +122,7 @@ export const listWorktrees = (project: string, repo: string, mac: boolean) =>
   invoke<Worktree[]>('list_worktrees', { project, repo, mac })
 export const removeWorktree = (project: string, repo: string, mac: boolean, path: string) =>
   invoke<void>('remove_worktree', { project, repo, mac, path })
+export const installCli = () => invoke<string>('install_cli')
 export const openIn = (project: string, repo: string, mac: boolean, finder: boolean) =>
   invoke<void>('open_in', { project, repo, mac, finder })
 

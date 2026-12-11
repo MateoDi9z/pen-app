@@ -493,6 +493,12 @@ La elección del volumen en bienvenida todavía no está implementada.
   si el destino coincide byte a byte con el ZIP; si no, se avisa sin borrar.
 - La UI: botón *Vault* en la cabecera (lista de ZIPs con *Restaurar*) y *Archivar en Vault* en
   Editar proyecto.
+- Archivar, restaurar y reintentar son jobs de la cola de transferencias (`JobKind::Archive`,
+  `Restore`, `VaultRetry`, con el id del proyecto y `repo` vacío): se validan al encolar (el error se
+  ve en el modal, que se cierra si se encoló), corren de a uno y se ven en la barra de actividad (sin
+  cancelar). El ZIP se arma sin el lock del estado: mientras el job está en la cola, los comandos que
+  cambian la config de ese proyecto se niegan, y un job de Vault no convive en la cola con jobs de
+  los repos de su proyecto (ni al revés). Así un segundo click no relanza la operación.
 
 **Ir y volver no deja nada.** La foto y el log de un repo existen solo mientras está en la Mac: se
 borran juntos cuando deja de estarlo (devolver, "quedarme con la del pendrive", o si su copia

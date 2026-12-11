@@ -67,6 +67,10 @@ fn is_transfer(k: &JobKind) -> bool {
     !matches!(k, JobKind::Clean)
 }
 
+fn is_vault(k: &JobKind) -> bool {
+    matches!(k, JobKind::Archive | JobKind::Restore | JobKind::VaultRetry)
+}
+
 fn timestamp() -> String {
     // SAFETY: `tm` se inicializa en cero (válido para libc::tm); localtime_r y strftime escriben
     // solo dentro de `tm` y `buf`, y strftime devuelve cuántos bytes escribió (< buf.len()).
@@ -182,6 +186,10 @@ impl Inner {
 
     fn enqueue(&self, kind: JobKind, repo: RepoKey, waiter: Option<Sender<(JobResult, Vec<String>)>>) -> std::result::Result<u64, String> {
         let mut q = self.lock_q();
+        // Un job de Vault mueve el proyecto entero: no convive con jobs de sus repos (ni al revés).
+        if q.list().iter().any(|j| j.repo.project == repo.project && is_vault(&j.kind) != is_vault(&kind)) {
+            return Err("Ese proyecto tiene otro trabajo en la cola: esperá a que termine.".into());
+        }
         if is_transfer(&kind) {
             let same = |j: &JobInfo| is_transfer(&j.kind) && j.repo == repo;
             if q.normal.iter().any(same) || q.current.as_ref().is_some_and(|c| same(&c.0)) {
@@ -285,6 +293,12 @@ impl Inner {
 
     fn run_job(&self, job: &JobInfo, cancel: &Cancel, cli: bool) -> JobResult {
         let err = |m: String| JobResult::Error { message: m };
+        if is_vault(&job.kind) {
+            return match crate::commands::run_vault_job(&self.shared, &*self.sink, &self.setup, &job.kind, &job.repo.project) {
+                Ok(()) => JobResult::Ok,
+                Err(m) => err(m),
+            };
+        }
         let cx = match self.context(&job.repo) {
             Ok(c) => c,
             Err(m) => return err(m),
@@ -303,6 +317,8 @@ impl Inner {
             JobKind::Bring => self.bring(job, &cx, &progress, cancel),
             JobKind::Return { use_mac } => self.give_back(job, &cx, use_mac, cli, &progress, cancel),
             JobKind::Clean => self.clean(job, &cx, cancel),
+            // ya corrieron arriba, antes de buscar el repo
+            JobKind::Archive | JobKind::Restore | JobKind::VaultRetry => return JobResult::Cancelled,
         };
         match res {
             Ok(r) => r,
@@ -311,7 +327,7 @@ impl Inner {
             Err(EngineError::Io { .. } | EngineError::Git(_)) if !cx.p.drive_root.is_dir() => match job.kind {
                 JobKind::Bring => err("Se desconectó el pendrive. No se copió nada a la Mac.".into()),
                 JobKind::Return { .. } => err("Se desconectó el pendrive. Tu copia en la Mac está intacta: reintentá cuando lo conectes.".into()),
-                JobKind::Clean => JobResult::Cancelled,
+                _ => JobResult::Cancelled,
             },
             Err(e) => err(e.to_string()),
         }
@@ -497,6 +513,21 @@ mod tests {
 
     fn location(t: &T, k: &str) -> Location {
         t.shared.lock().unwrap().state.repos[k].location
+    }
+
+    #[test]
+    fn vault_job_is_queued_once_and_blocks_jobs_of_its_project() {
+        let t = setup(&["core"]);
+        let vault = RepoKey { project: "p".into(), repo: String::new() };
+        let held = t.shared.lock().unwrap(); // el job queda en curso hasta soltar el lock
+        t.worker.enqueue(JobKind::Restore, vault.clone()).unwrap();
+        assert!(t.worker.enqueue(JobKind::Restore, vault.clone()).is_err());
+        assert!(t.worker.enqueue(JobKind::Bring, key("core")).is_err());
+        drop(held);
+        wait_finished(&t.sink, 1);
+        assert!(matches!(finished(&t.sink)[0].1, JobResult::Error { .. }));
+        assert!(t.drive.join("core/a.txt").exists());
+        t.worker.enqueue(JobKind::Bring, key("core")).unwrap();
     }
 
     #[test]

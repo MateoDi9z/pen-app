@@ -103,8 +103,9 @@ un issue!
 
 Después de instalar `PENAPP.app` en `/Applications`, podés invocar el CLI sin
 abrir la interfaz con `/Applications/PENAPP.app/Contents/MacOS/penapp --pen --help`.
-Para tener `pen` en el PATH, elegí una carpeta que ya esté en tu PATH y creá
-un enlace solo si no existe otro comando `pen`:
+Para tener `pen` en el PATH, tocá **Instalar comando pen** en Ajustes: crea
+`~/.local/bin/pen` apuntando a la app, sin pisar otro `pen` que ya exista. A mano es
+lo mismo:
 
 ```sh
 command -v pen  # si ya existe, no lo reemplaces

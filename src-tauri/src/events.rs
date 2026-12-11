@@ -18,6 +18,10 @@ pub enum JobKind {
     Bring,
     Return { use_mac: bool },
     Clean,
+    /// Vault: el `RepoKey` lleva el id del proyecto y `repo` vacío.
+    Archive,
+    Restore,
+    VaultRetry,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

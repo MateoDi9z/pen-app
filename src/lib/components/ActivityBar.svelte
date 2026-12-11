@@ -1,7 +1,7 @@
 <script lang="ts">
   import * as api from '../api'
   import { humanBytes } from '../format'
-  import { jobLabel, store } from '../store.svelte'
+  import { isVault, jobLabel, store } from '../store.svelte'
 
   const words = { scanning: 'Revisando', copying: 'Copiando', verifying: 'Verificando', finishing: 'Terminando', cleaning: 'Limpiando pendrive', deleting: 'Borrando' }
   const a = $derived(store.activity)
@@ -14,8 +14,9 @@
   }
   const dir = (k: typeof a extends null ? never : NonNullable<typeof a>['job']['kind']) =>
     k === 'bring' ? ' → Mac' : k === 'clean' ? '' : ' → pendrive'
+  const vaultWords = { archive: 'Archivando en Vault', restore: 'Restaurando de Vault', vault_retry: 'Reintentando Vault de' } as Record<string, string>
   const queued = (j: (typeof store.queue)[number]) =>
-    j.kind === 'clean' ? `limpiar ${jobLabel(j)}` : jobLabel(j)
+    j.kind === 'clean' ? `limpiar ${jobLabel(j)}` : isVault(j) ? `${vaultWords[j.kind as string]} ${jobLabel(j)}` : jobLabel(j)
   const fail = (e: unknown) => store.notices.push(String(e))
 </script>
 
@@ -25,12 +26,14 @@
       <span class="what">
         {#if deleting}
           Borrando {jobLabel(job)} de la Mac
+        {:else if isVault(job)}
+          {queued(job)}
         {:else}
           {job.kind === 'clean' ? words.cleaning : a ? words[a.progress.phase] : words.scanning}
           {jobLabel(job)}{dir(job.kind)}
         {/if}
       </span>
-      {#if deleting}
+      {#if deleting || isVault(job)}
         <progress></progress>
       {:else if a}
         <progress max={a.progress.bytes_total || 1} value={a.progress.bytes_done}></progress>
@@ -40,7 +43,7 @@
           {#if a.eta !== null}· {eta(a.eta)}{/if}
         </span>
       {/if}
-      <button class="link" onclick={() => api.cancelCurrent().catch(fail)} aria-label="Cancelar">✕</button>
+      {#if !isVault(job)}<button class="link" onclick={() => api.cancelCurrent().catch(fail)} aria-label="Cancelar">✕</button>{/if}
     {:else}
       <span class="muted">Sin actividad</span>
     {/if}

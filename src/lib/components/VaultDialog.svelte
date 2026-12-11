@@ -2,38 +2,29 @@
   import { ask } from '@tauri-apps/plugin-dialog'
   import { restoreProject, retryVaultOp } from '../api'
   import { humanBytes } from '../format'
-  import { refresh, store } from '../store.svelte'
+  import { isVault, refresh, store } from '../store.svelte'
   import Modal from './Modal.svelte'
 
   const close = () => (store.dialog = null)
-  let busy = $state<string | null>(null)
   let error = $state('')
+  // en la cola o en curso: el botón no se puede volver a tocar
+  const queued = (id: string) => store.queue.some((j) => isVault(j) && j.repo.project === id)
+
+  /** Encola y cierra: el trabajo sigue en la cola de abajo. */
+  async function run(op: Promise<void>) {
+    error = ''
+    try {
+      await op
+      close()
+    } catch (e) {
+      error = String(e)
+    }
+    refresh()
+  }
 
   async function restore(id: string, name: string) {
     if (!(await ask(`${name} vuelve al pendrive y el ZIP se retira recién cuando todo quedó verificado.`, { kind: 'warning' }))) return
-    busy = id
-    error = ''
-    try {
-      await restoreProject(id)
-    } catch (e) {
-      error = String(e)
-    } finally {
-      busy = null
-      refresh()
-    }
-  }
-
-  async function retry(id: string) {
-    busy = id
-    error = ''
-    try {
-      await retryVaultOp(id)
-    } catch (e) {
-      error = String(e)
-    } finally {
-      busy = null
-      refresh()
-    }
+    run(restoreProject(id))
   }
 </script>
 
@@ -44,9 +35,9 @@
         <span class="grow">{z.name}</span>
         {#if z.has_zip}<span class="muted">{humanBytes(z.size)}</span>{/if}
         {#if z.pending}
-          <button disabled={busy !== null} onclick={() => retry(z.id)}>{busy === z.id ? 'Reintentando…' : 'Reintentar'}</button>
+          <button disabled={queued(z.id)} onclick={() => run(retryVaultOp(z.id))}>{queued(z.id) ? 'En la cola…' : 'Reintentar'}</button>
         {:else}
-          <button disabled={busy !== null} onclick={() => restore(z.id, z.name)}>{busy === z.id ? 'Restaurando…' : 'Restaurar'}</button>
+          <button disabled={queued(z.id)} onclick={() => restore(z.id, z.name)}>{queued(z.id) ? 'En la cola…' : 'Restaurar'}</button>
         {/if}
       </div>
       {#if z.pending}

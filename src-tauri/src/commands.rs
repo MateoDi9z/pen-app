@@ -277,27 +277,28 @@ fn vault_paths(sh: &Shared, id: &str) -> Result<VaultPaths, String> {
     Ok(VaultPaths { project: path, archive: vault.join(format!("{id}.zip")), vault })
 }
 
-fn vault_common(core: &Core, sh: &Shared) -> Result<(), String> {
+fn vault_common(setup: &SetupQueue, sh: &Shared) -> Result<(), String> {
     if sh.data_dir.join("migration.json").exists() { return Err("Hay una migración pendiente.".into()); }
-    if core.setup.busy() { return Err("Hay preparaciones en curso.".into()); }
+    if setup.busy() { return Err("Hay preparaciones en curso.".into()); }
     migration_preflight(sh)
 }
 
 /// Tras un archivado confirmado: libera el árbol verificado (si falla solo avisa, el ZIP ya está),
 /// marca el proyecto como archivado y lo saca de la biblioteca.
-fn finish_archive(core: &Core, sh: &mut Shared, id: &str, verified: &Path) -> Result<(), String> {
+fn finish_archive(sink: &dyn Sink, sh: &mut Shared, id: &str, verified: &Path) -> Result<(), String> {
     if let Err(e) = crate::engine::vault::purge_verified(verified, id) {
-        core.notice(format!("Archivado, pero no pude liberar el espacio de {}: {e}. Se purga al reiniciar con el pendrive.", verified.join(id).display()));
+        sink.emit(Event::Notice { message: format!("Archivado, pero no pude liberar el espacio de {}: {e}. Se purga al reiniciar con el pendrive.", verified.join(id).display()) });
     }
     sh.config.archived.insert(id.into());
     sh.config.save(&sh.data_dir).map_err(|e| format!("Archivado, pero no pude guardar la config ({e}); se corrige al reiniciar."))?;
-    resync(core, sh)
+    resync(sink, sh)
 }
 
-fn resync(core: &Core, sh: &mut Shared) -> Result<(), String> {
+fn resync(sink: &dyn Sink, sh: &mut Shared) -> Result<(), String> {
     let warnings = reconcile(&sh.config, &mut sh.state, &sh.data_dir, false);
     sh.state.save(&sh.data_dir).map_err(s)?;
-    notify_repos(core, warnings);
+    warnings.into_iter().for_each(|message| sink.emit(Event::Notice { message }));
+    sink.emit(Event::ReposChanged);
     Ok(())
 }
 
@@ -305,63 +306,62 @@ fn archive_check(p: &Path) -> Result<(), crate::engine::EngineError> {
     no_external_activity(p).map_err(crate::engine::EngineError::Invalid)
 }
 
-/// Mueve el proyecto completo del pendrive a un ZIP en `penapp/vault`.
-pub fn archive_vault(core: &Core, id: &str) -> Result<(), String> {
-    let _gate = core.migration_gate.lock().unwrap_or_else(|e| e.into_inner());
-    core.worker.with_idle(|sh| {
-        vault_common(core, sh)?;
-        let paths = vault_paths(sh, id)?;
-        no_external_activity(&paths.project)?;
-        let (pending, verified) = crate::engine::vault::staging_dirs(&paths.vault).map_err(s)?;
-        no_vault_pending(&pending, id, &["archivar", "restaurar"])?;
-        crate::engine::vault::archive_project_checked(
-            &paths.project, &paths.archive, &pending.join(format!("{id}.archivar")), &verified.join(id),
-            &sh.config.excludes, &archive_check,
-        ).map_err(s)?;
-        finish_archive(core, sh, id, &verified)
-    })
+/// Lo que un job de Vault necesita, tomado bajo el lock; el trabajo pesado corre sin él.
+struct VaultJob { paths: VaultPaths, pending: PathBuf, verified: PathBuf, ex: Excludes }
+
+fn vault_job(m: &Mutex<Shared>, setup: &SetupQueue, id: &str) -> Result<VaultJob, String> {
+    let sh = lock(m);
+    vault_common(setup, &sh)?;
+    let paths = vault_paths(&sh, id)?;
+    let (pending, verified) = crate::engine::vault::staging_dirs(&paths.vault).map_err(s)?;
+    Ok(VaultJob { paths, pending, verified, ex: sh.config.excludes.clone() })
 }
 
-fn restore_in(core: &Core, sh: &mut Shared, id: &str) -> Result<(), String> {
-    let paths = vault_paths(sh, id)?;
-    let (pending, _) = crate::engine::vault::staging_dirs(&paths.vault).map_err(s)?;
-    no_vault_pending(&pending, id, &["archivar"])?;
-    crate::engine::vault::restore_project(&paths.archive, &paths.project, &pending.join(format!("{id}.restaurar"))).map_err(s)?;
+fn restore_unlocked(m: &Mutex<Shared>, sink: &dyn Sink, j: &VaultJob, id: &str) -> Result<(), String> {
+    no_vault_pending(&j.pending, id, &["archivar"])?;
+    crate::engine::vault::restore_project(&j.paths.archive, &j.paths.project, &j.pending.join(format!("{id}.restaurar"))).map_err(s)?;
+    let mut sh = lock(m);
     if sh.config.archived.remove(id) {
         sh.config.save(&sh.data_dir).map_err(|e| format!("Restaurado, pero no pude guardar la config ({e}); se corrige al reiniciar."))?;
     }
-    resync(core, sh)
+    resync(sink, &mut sh)
 }
 
-/// Restaura al workdir del pendrive y recién entonces retira el ZIP.
-pub fn restore_vault(core: &Core, id: &str) -> Result<(), String> {
-    let _gate = core.migration_gate.lock().unwrap_or_else(|e| e.into_inner());
-    core.worker.with_idle(|sh| {
-        vault_common(core, sh)?;
-        restore_in(core, sh, id)
-    })
-}
-
-/// Reanuda una operación cortada: un archivado se completa o vuelve al workdir; una restauración se retoma.
-pub fn retry_vault(core: &Core, id: &str) -> Result<(), String> {
-    let _gate = core.migration_gate.lock().unwrap_or_else(|e| e.into_inner());
-    core.worker.with_idle(|sh| {
-        vault_common(core, sh)?;
-        let paths = vault_paths(sh, id)?;
-        let (pending, verified) = crate::engine::vault::staging_dirs(&paths.vault).map_err(s)?;
-        let cut = pending.join(format!("{id}.archivar"));
-        if std::fs::symlink_metadata(&cut).is_ok() {
-            crate::engine::vault::resume_archive(&paths.project, &paths.archive, &cut, &verified.join(id), &sh.config.excludes, &archive_check).map_err(s)?;
-            if paths.archive.is_file() && std::fs::symlink_metadata(&paths.project).is_err() {
-                return finish_archive(core, sh, id, &verified);
+/// Corre un job de Vault desde la cola. Con el job en la cola, los comandos que cambian la
+/// config de ese proyecto se niegan (`transfer_in_queue`), así que el ZIP se arma sin el lock.
+pub fn run_vault_job(m: &Mutex<Shared>, sink: &dyn Sink, setup: &SetupQueue, kind: &JobKind, id: &str) -> Result<(), String> {
+    let j = vault_job(m, setup, id)?;
+    let cut = j.pending.join(format!("{id}.archivar"));
+    match kind {
+        JobKind::Archive => {
+            no_external_activity(&j.paths.project)?;
+            no_vault_pending(&j.pending, id, &["archivar", "restaurar"])?;
+            crate::engine::vault::archive_project_checked(&j.paths.project, &j.paths.archive, &cut, &j.verified.join(id), &j.ex, &archive_check).map_err(s)?;
+            finish_archive(sink, &mut lock(m), id, &j.verified)
+        }
+        JobKind::Restore => restore_unlocked(m, sink, &j, id),
+        // Reanuda una operación cortada: un archivado se completa o vuelve al workdir; una restauración se retoma.
+        _ if std::fs::symlink_metadata(&cut).is_ok() => {
+            crate::engine::vault::resume_archive(&j.paths.project, &j.paths.archive, &cut, &j.verified.join(id), &j.ex, &archive_check).map_err(s)?;
+            let mut sh = lock(m);
+            if j.paths.archive.is_file() && std::fs::symlink_metadata(&j.paths.project).is_err() {
+                return finish_archive(sink, &mut sh, id, &j.verified);
             }
-            return resync(core, sh);
+            resync(sink, &mut sh)
         }
-        if std::fs::symlink_metadata(pending.join(format!("{id}.restaurar"))).is_ok() || paths.archive.is_file() {
-            return restore_in(core, sh, id);
-        }
-        Err("No hay ninguna operación pendiente de este proyecto.".into())
-    })
+        _ if std::fs::symlink_metadata(j.pending.join(format!("{id}.restaurar"))).is_ok() || j.paths.archive.is_file() => restore_unlocked(m, sink, &j, id),
+        _ => Err("No hay ninguna operación pendiente de este proyecto.".into()),
+    }
+}
+
+/// Valida de entrada (para que el error se vea en el acto) y encola el job de Vault.
+fn enqueue_vault(c: &Core, kind: JobKind, id: String) -> Result<(), String> {
+    {
+        let sh = lock(&c.shared);
+        vault_common(&c.setup, &sh)?;
+        vault_paths(&sh, &id)?;
+    }
+    c.worker.enqueue(kind, RepoKey { project: id, repo: String::new() }).map(|_| ())
 }
 
 fn is_mountpoint(path: &Path) -> Result<bool, String> {
@@ -878,17 +878,17 @@ pub async fn migrate_drive(core: Cx<'_>) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn archive_project(core: Cx<'_>, id: String) -> Result<(), String> {
-    blocking_any(core, move |c| archive_vault(c, &id)).await
+    blocking(core, move |c| enqueue_vault(c, JobKind::Archive, id)).await
 }
 
 #[tauri::command]
 pub async fn retry_vault_op(core: Cx<'_>, id: String) -> Result<(), String> {
-    blocking_any(core, move |c| retry_vault(c, &id)).await
+    blocking(core, move |c| enqueue_vault(c, JobKind::VaultRetry, id)).await
 }
 
 #[tauri::command]
 pub async fn restore_project(core: Cx<'_>, id: String) -> Result<(), String> {
-    blocking_any(core, move |c| restore_vault(c, &id)).await
+    blocking(core, move |c| enqueue_vault(c, JobKind::Restore, id)).await
 }
 
 #[tauri::command]
@@ -1114,6 +1114,20 @@ pub async fn remove_worktree(core: Cx<'_>, project: String, repo: String, mac: b
         })?;
         c.sink.emit(Event::ReposChanged);
         Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+/// Enlaza `~/.local/bin/pen` a la app instalada en /Applications.
+pub async fn install_cli(core: Cx<'_>) -> Result<String, String> {
+    blocking_any(core, |c| {
+        let exe = std::env::current_exe().map_err(s)?;
+        if !exe.starts_with("/Applications") || !exe.to_string_lossy().contains(".app/Contents/MacOS/") {
+            return Err("Instalá PENAPP en /Applications antes de instalar el comando pen.".into());
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("No se encontró HOME.")?;
+        crate::cli::install_pen(&exe, &home.join(".local/bin"), c.setup.shell_path())
     })
     .await
 }

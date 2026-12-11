@@ -188,9 +188,49 @@ fn status(data: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Crea `<bin>/pen` → `exe` sin pisar ningún otro `pen`. Devuelve el mensaje para la UI.
+pub fn install_pen(exe: &Path, bin: &Path, shell_path: &str) -> Result<String, String> {
+    let link = bin.join("pen");
+    let ours = std::fs::read_link(&link).is_ok_and(|t| t == exe);
+    if !ours {
+        if link.symlink_metadata().is_ok() {
+            return Err(format!("Ya existe {}: no lo reemplazo.", link.display()));
+        }
+        if let Some(other) = std::env::split_paths(shell_path).map(|d| d.join("pen")).find(|p| p.symlink_metadata().is_ok()) {
+            return Err(format!("Ya hay otro comando pen en {}: no lo reemplazo.", other.display()));
+        }
+        std::fs::create_dir_all(bin).map_err(|e| format!("No pude crear {}: {e}", bin.display()))?;
+        std::os::unix::fs::symlink(exe, &link).map_err(|e| format!("No pude crear {}: {e}", link.display()))?;
+    }
+    if std::env::split_paths(shell_path).any(|d| d == bin) {
+        Ok("Comando pen instalado: abrí una terminal nueva y probá pen --help.".into())
+    } else {
+        Ok(format!("Instalado en {}, pero esa carpeta no está en tu PATH: agregá export PATH=\"{}:$PATH\" a tu ~/.zshrc.", link.display(), bin.display()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_pen_links_once_and_never_replaces_another_pen() {
+        let t = tempfile::tempdir().unwrap();
+        let (exe, bin, other) = (t.path().join("penapp"), t.path().join("bin"), t.path().join("otro"));
+        std::fs::write(&exe, "").unwrap();
+        let path = std::env::join_paths([&bin]).unwrap().into_string().unwrap();
+        assert!(install_pen(&exe, &bin, &path).unwrap().contains("terminal nueva"));
+        assert_eq!(std::fs::read_link(bin.join("pen")).unwrap(), exe);
+        assert!(install_pen(&exe, &bin, &path).is_ok());
+        assert!(install_pen(&t.path().join("otra-app"), &bin, &path).is_err());
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("pen"), "").unwrap();
+        let bin2 = t.path().join("bin2");
+        let path2 = std::env::join_paths([&other, &bin2]).unwrap().into_string().unwrap();
+        assert!(install_pen(&exe, &bin2, &path2).is_err());
+        assert!(!bin2.join("pen").exists());
+        assert!(install_pen(&exe, &bin2, "/usr/bin").unwrap().contains("no está en tu PATH"));
+    }
 
     #[test]
     fn init_detects_concurrent_edit_and_does_not_overwrite_new_file() {

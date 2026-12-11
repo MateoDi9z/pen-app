@@ -61,7 +61,7 @@ function updateActivity(job: JobInfo, progress: Progress) {
 }
 
 export function projectName(id: string) {
-  return store.view?.projects.find((p) => p.id === id)?.name ?? id
+  return store.view?.projects.find((p) => p.id === id)?.name ?? store.view?.vault.find((z) => z.id === id)?.name ?? id
 }
 
 /** "Proyecto/repo" con el nombre del repo si tiene uno. */
@@ -72,11 +72,13 @@ export function repoLabel(k: RepoKey) {
 
 async function notify(job: JobInfo, result: JobResult) {
   if (document.hasFocus()) return
-  const name = repoLabel(job.repo)
+  const name = jobLabel(job)
   let body: string | null = null
   if (result.type === 'error') body = result.message
   else if (result.type === 'conflicts') body = `${name}: hay conflictos, resolvelos en PENAPP`
   else if (result.type === 'ok' && job.kind === 'bring') body = `${name} ya está en la Mac`
+  else if (result.type === 'ok' && job.kind === 'archive') body = `${name} quedó archivado en Vault`
+  else if (result.type === 'ok' && job.kind === 'restore') body = `${name} volvió de Vault al pendrive`
   else if (result.type === 'ok' && typeof job.kind === 'object') body = `${name} volvió al pendrive`
   if (!body) return
   try {
@@ -89,7 +91,8 @@ async function notify(job: JobInfo, result: JobResult) {
   }
 }
 
-export const jobLabel = (j: JobInfo) => repoLabel(j.repo)
+export const isVault = (j: JobInfo) => j.kind === 'archive' || j.kind === 'restore' || j.kind === 'vault_retry'
+export const jobLabel = (j: JobInfo) => (isVault(j) ? projectName(j.repo.project) : repoLabel(j.repo))
 
 let inFlight = false
 let again = false
@@ -146,7 +149,7 @@ export function handleEvent(e: Event) {
         store.dialog = { kind: 'conflicts', project: e.job.repo.project, repo: e.job.repo.repo }
       }
       if (e.result.type === 'error') {
-        store.notices.push(`${repoLabel(e.job.repo)}: ${e.result.message}`)
+        store.notices.push(`${jobLabel(e.job)}: ${e.result.message}`)
       }
       notify(e.job, e.result)
       refresh()

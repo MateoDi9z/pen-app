@@ -1,7 +1,7 @@
 <script lang="ts">
   import { ask, open } from '@tauri-apps/plugin-dialog'
   import { getVersion } from '@tauri-apps/api/app'
-  import { checkUpdate, getView, migrateDrive, saveSettings, setTheme, type Theme } from '../api'
+  import { checkUpdate, getView, installCli, migrateDrive, saveSettings, setTheme, type Theme } from '../api'
   import { installUpdate, refresh, store } from '../store.svelte'
   import Modal from './Modal.svelte'
 
@@ -37,6 +37,8 @@
   let version = $state('')
   getVersion().then((v) => (version = v))
   let checking = $state(false)
+  let cliMsg = $state('')
+  const installPen = () => installCli().then((m) => (cliMsg = m)).catch((e) => (cliMsg = String(e)))
   let upMsg = $state('')
 
   async function check() {
@@ -150,6 +152,12 @@
       {:else}
         <button disabled={checking} onclick={check}>{checking ? 'Buscando…' : 'Buscar actualizaciones'}</button>
       {/if}
+    </div>
+  {/if}
+  {#if !welcome}
+    <div class="field">
+      <span class="muted grow">{cliMsg || 'Comando pen para la terminal y los agentes.'}</span>
+      <button onclick={installPen}>Instalar comando pen</button>
     </div>
   {/if}
   {#if error}<p class="err">{error}</p>{/if}
