@@ -4,6 +4,7 @@ import { isPermissionGranted, requestPermission, sendNotification } from '@tauri
 import type { Event, JobInfo, JobResult, Progress, RepoKey, View } from './api'
 
 export type Dialog =
+  | { kind: 'order' | 'shortcuts' }
   | { kind: 'both'; project: string; repo: string }
   | { kind: 'conflicts'; project: string; repo: string }
   | { kind: 'project'; id: string | null }
@@ -17,6 +18,7 @@ export const keyOf = (k: RepoKey) => `${k.project}/${k.repo}`
 // Estado global (un solo objeto: los módulos no pueden reasignar `$state` exportado).
 export const store = $state({
   view: null as View | null,
+  selectedDriveId: null as string | null,
   error: null as string | null,
   /** `<lado>:<project>` -> rutas de repo marcadas. */
   selection: {} as Record<string, string[]>,
@@ -41,6 +43,11 @@ export const store = $state({
   update: null as string | null,
   updating: false,
 })
+
+export function visibleDrive() {
+  const v = store.view
+  return v?.drives.find(d => d.id === store.selectedDriveId) ?? v?.drive
+}
 
 let sample: { jobId: number; bytes: number; t: number } | null = null
 

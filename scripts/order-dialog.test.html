@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<title>Prueba de Ordenar proyectos</title>
+<div id="dialog"></div>
+<pre id="result">Ejecutando…</pre>
+<script type="module">
+  import { mount, tick, unmount } from 'svelte'
+  import { mockIPC } from '@tauri-apps/api/mocks'
+  import { store } from '../src/lib/store.svelte.ts'
+  import '../src/app.css'
+
+  const result = document.querySelector('#result')
+  try {
+    const { default: OrderDialog } = await import('../src/lib/components/OrderDialog.svelte')
+    const projects = ['Alfa', 'Beta', 'Gamma'].map((name, i) => ({
+      id: `p${i}`, name, dir: name, logo: null, repos: [],
+    }))
+    const view = { projects, notices: [], queue: [] }
+    store.view = view
+    const saves = []
+    let fail = true
+    let refreshes = 0
+    mockIPC((cmd, args) => {
+      if (cmd === 'get_view') { refreshes++; return view }
+      if (cmd !== 'reorder_projects') throw Error(cmd)
+      saves.push(args.ids)
+      if (fail) throw Error('biblioteca modificada')
+    })
+
+    const rows = () => [...document.querySelectorAll('[role=option]')]
+    const names = () => rows().map(row => row.textContent.trim()).join(',')
+    const list = () => document.querySelector('[role=listbox]')
+    const check = (ok, msg) => { if (!ok) throw Error(msg) }
+    const open = async () => {
+      store.dialog = { kind: 'order' }
+      const component = mount(OrderDialog, { target: document.querySelector('#dialog') })
+      await tick()
+      await tick()
+      return component
+    }
+    const key = async (key, altKey = false) => {
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key, altKey, bubbles: true }))
+      await tick()
+    }
+    const pointer = (type, row) => {
+      const { left, top, height } = row.getBoundingClientRect()
+      row.dispatchEvent(new PointerEvent(type, {
+        bubbles: true, pointerId: 1, isPrimary: true, clientX: left + 4, clientY: top + height / 2,
+      }))
+    }
+    const first = await open()
+    check(names() === 'Alfa,Beta,Gamma', 'Faltan proyectos o se alteró el orden inicial')
+    check(document.activeElement === list(), 'La lista no recibió el foco')
+    await key('ArrowDown')
+    await key('ArrowUp', true)
+    check(names() === 'Beta,Alfa,Gamma', 'No se movió el proyecto seleccionado')
+    check(document.activeElement === list() && document.getElementById(list().getAttribute('aria-activedescendant')) === rows()[0], 'Se perdió el foco del proyecto')
+    await key('ArrowUp', true)
+    check(names() === 'Beta,Alfa,Gamma', 'Se movió fuera de la lista')
+    document.querySelector('dialog').dispatchEvent(new Event('cancel', {cancelable: true}))
+    await tick()
+    check(store.dialog === null && saves.length === 0, 'Escape debe descartar sin guardar')
+    await unmount(first)
+
+    const second = await open()
+    check(names() === 'Alfa,Beta,Gamma', 'Cancelar modificó la biblioteca')
+    pointer('pointerdown', rows()[2])
+    pointer('pointermove', rows()[0])
+    pointer('pointerup', rows()[0])
+    await tick()
+    check(names() === 'Gamma,Alfa,Beta', 'No se pudo arrastrar a otra fila')
+    const confirm = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Listo')
+    confirm.click()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    check(document.querySelector('[role=alert]')?.textContent.includes('biblioteca modificada') && store.dialog !== null, 'El error debe permitir reintentar')
+    fail = false
+    confirm.click()
+    confirm.click()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    check(saves.length === 2 && saves[1].join(',') === 'p2,p0,p1', 'El reintento debe guardar los IDs una sola vez')
+    check(refreshes === 1 && store.dialog === null, 'Falta refrescar y cerrar al guardar')
+    await unmount(second)
+    result.textContent = 'OK'
+  } catch (error) {
+    result.textContent = `FALLO: ${error}`
+  }
+</script>
+</html>
