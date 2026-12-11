@@ -24,6 +24,20 @@ pub struct RepoState {
 #[serde(default)]
 pub struct State {
     pub repos: BTreeMap<String, RepoState>,
+    pub branches: BTreeMap<String, Branches>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Branches {
+    pub mac: Option<String>,
+    pub drive: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BranchView {
+    pub name: String,
+    pub last_known: bool,
 }
 
 pub fn repo_key(project_id: &str, repo_path: &str) -> String {
@@ -31,6 +45,19 @@ pub fn repo_key(project_id: &str, repo_path: &str) -> String {
 }
 
 impl State {
+    pub fn branch_view(&mut self, key: &str, mac: bool, current: std::result::Result<Option<String>, ()>) -> Option<BranchView> {
+        let last_known = !matches!(current, Ok(Some(_)));
+        if let Ok(name) = current {
+            if name.is_some() || self.branches.contains_key(key) {
+                let branches = self.branches.entry(key.to_string()).or_default();
+                *if mac { &mut branches.mac } else { &mut branches.drive } = name;
+            }
+        }
+        let branches = self.branches.get(key)?;
+        let name = if mac { &branches.mac } else { &branches.drive };
+        name.clone().map(|name| BranchView { name, last_known })
+    }
+
     pub fn load(data_dir: &Path) -> Result<State> {
         Ok(fsutil::read_json(&data_dir.join("state.json"))?.unwrap_or_default())
     }
@@ -94,6 +121,15 @@ pub fn decide(stored: Option<Location>, mac_exists: bool, drive_exists: Option<b
 /// `purge_staging` solo en el arranque: un montaje durante un traer no debe borrar su staging.
 pub fn reconcile(cfg: &Config, st: &mut State, data_dir: &Path, purge_staging: bool) -> Vec<String> {
     let mut warns = Vec::new();
+    let staging = cfg.mac_root.join(".penapp");
+    let has_residue = ["rescate", "trash"].iter().any(|dir| {
+        match std::fs::read_dir(staging.join(dir)) {
+            Ok(entries) => entries.into_iter().any(|entry| {
+                entry.map(|e| *dir != "trash" || e.file_name() != "verified").unwrap_or(true)
+            }),
+            Err(e) => e.kind() != io::ErrorKind::NotFound,
+        }
+    });
     let mut keep = std::collections::BTreeSet::new();
     for project in &cfg.projects {
         if cfg.archived.contains(&project.id) {
@@ -114,6 +150,10 @@ pub fn reconcile(cfg: &Config, st: &mut State, data_dir: &Path, purge_staging: b
             };
             let stored = st.repos.get(&key);
             let stored_loc = stored.map(|r| r.location);
+            if has_residue && stored_loc == Some(Location::Mac) && !p.mac.exists() {
+                warns.push(format!("{} / {}: hay copias de recuperación en {}; revisalas antes de continuar.", project.name, repo.path, staging.display()));
+                continue;
+            }
             let drive_exists = drive_connected.then(|| p.drive.exists());
             let (loc, aviso) = decide(stored_loc, p.mac.exists(), drive_exists);
             if let Some(a) = aviso {
@@ -141,8 +181,8 @@ pub fn reconcile(cfg: &Config, st: &mut State, data_dir: &Path, purge_staging: b
             }
         }
     }
-    // Logs de proyectos que ya no están en la config.
-    if purge_staging {
+    // Logs de proyectos que ya no están en la config; con residuos de recuperación se conservan.
+    if purge_staging && !has_residue {
         let logs = data_dir.join("logs");
         for e in std::fs::read_dir(&logs).into_iter().flatten().flatten() {
             if !cfg.projects.iter().any(|p| *p.id == *e.file_name()) {
@@ -154,7 +194,7 @@ pub fn reconcile(cfg: &Config, st: &mut State, data_dir: &Path, purge_staging: b
     }
     if purge_staging && !cfg.drives.is_empty() && cfg.drives.iter().all(|d| d.root.is_dir()) {
         let staging = cfg.mac_root.join(".penapp");
-        for sub in ["incoming", "trash"] {
+        for sub in ["incoming", "trash/verified"] {
             if let Err(e) = purge_dir_contents(&staging.join(sub), &cfg.mac_root) {
                 warns.push(e.to_string());
             }
@@ -169,6 +209,42 @@ mod tests {
     use crate::config::{Config, Drive, Project, Repo};
     use crate::engine::{Kind, Snapshot};
     use std::{fs, path::Path};
+
+    #[test]
+    fn branches_survive_unavailable_and_errors_and_old_state_loads() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("state.json"), r#"{"repos":{}}"#).unwrap();
+        let mut state = State::load(t.path()).unwrap();
+        let first = state.branch_view("p/r", true, Ok(Some("feature/a".into())));
+        assert!(!first.unwrap().last_known);
+        let old = state.branch_view("p/r", true, Err(()));
+        assert_eq!(old.unwrap().name, "feature/a");
+        state.save(t.path()).unwrap();
+        let mut loaded = State::load(t.path()).unwrap();
+        let old = loaded.branch_view("p/r", true, Err(())).unwrap();
+        assert_eq!(old.name, "feature/a");
+        assert!(old.last_known);
+        assert!(loaded.branch_view("p/r", false, Err(())).is_none());
+    }
+
+    #[test]
+    fn replaced_checkout_clears_branch_but_missing_checkout_keeps_it() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        crate::engine::testutil::git(&repo, &["init", "-q", "-b", "original"]);
+        let path = std::env::var("PATH").unwrap();
+        let mut state = State::default();
+        let read = || crate::engine::git::branch(&repo, || &path).map_err(|_| ());
+        assert_eq!(state.branch_view("p/r", true, read()).unwrap().name, "original");
+        fs::rename(&repo, t.path().join("apartado")).unwrap();
+        assert!(state.branch_view("p/r", true, read()).unwrap().last_known);
+        fs::create_dir(&repo).unwrap();
+        assert!(state.branch_view("p/r", true, read()).is_none());
+        state.save(t.path()).unwrap();
+        let mut state = State::load(t.path()).unwrap();
+        assert!(state.branch_view("p/r", true, Err(())).is_none());
+    }
 
     #[test] fn decide_table() {
         use Location::*;
@@ -286,6 +362,16 @@ mod tests {
         assert_eq!(st.repos[&repo_key("p", "r")].pending_clean, vec!["x".to_string()]);
     }
 
+    #[test] fn reconcile_keeps_orphan_logs_when_rescue_has_residue() {
+        let f = fx();
+        for log in ["logs/viejo/z/setup.log", "logs/p/r/setup.log"] {
+            fs::create_dir_all(f.data.join(log).parent().unwrap()).unwrap();
+            fs::write(f.data.join(log), "x").unwrap();
+        }
+        fs::create_dir_all(f.mac.join(".penapp/rescate/copia")).unwrap();
+        reconcile(&f.cfg, &mut State::default(), &f.data, true);
+        assert!(f.data.join("logs/viejo/z/setup.log").exists() && f.data.join("logs/p/r/setup.log").exists());
+    }
     #[test] fn reconcile_without_purge_keeps_staging() {
         let f = fx();
         let inc = f.mac.join(".penapp/incoming");
@@ -300,13 +386,15 @@ mod tests {
         let inc = f.mac.join(".penapp/incoming");
         fs::create_dir_all(inc.join("x")).unwrap();
         fs::create_dir_all(f.mac.join(".penapp/trash/y")).unwrap();
+        fs::create_dir_all(f.mac.join(".penapp/trash/verified/z")).unwrap();
         reconcile(&f.cfg, &mut State::default(), &f.data, true);
         assert!(inc.join("x").exists());
         f.cfg.drives[0].root = real_drive;
         reconcile(&f.cfg, &mut State::default(), &f.data, true);
         assert!(inc.is_dir() && fs::read_dir(&inc).unwrap().count() == 0);
         let tr = f.mac.join(".penapp/trash");
-        assert!(tr.is_dir() && fs::read_dir(&tr).unwrap().count() == 0);
+        assert!(tr.join("y").is_dir());
+        assert_eq!(fs::read_dir(tr.join("verified")).unwrap().count(), 0);
         let _: &Path = &tr;
     }
 }

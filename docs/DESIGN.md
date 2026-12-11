@@ -150,10 +150,12 @@ Un repo que existe solo en la Mac (creado ahí) es `EnMac` con foto vacía: devo
 
 **Reconciliación al arrancar la app** (cubre cualquier corte a mitad de operación):
 - estado `EnPendrive` pero existe `M` → `EnAmbos`.
-- estado `EnMac` pero no existe `M` y sí `D` → `EnPendrive` (con aviso).
+- estado `EnMac` pero no existe `M` y sí `D` → `EnPendrive` (con aviso), salvo
+  si hay residuos de recuperación: se conserva el estado y la foto para revisión.
 - repos que ya no están en la config se olvidan (estado y foto), **salvo los `EnMac`**: una config
   apartada por dañada no puede borrar la foto de un repo prestado.
-- se borran restos de `mac_root/.penapp/` (`incoming/`, `trash/`) y temporales `*.penapp-tmp`.
+- Con el lock y todos los discos conectados se limpian `incoming/` y
+  `trash/verified/`; nunca se purgan automáticamente `rescate/` ni la papelera antigua.
 
 ## 9. Traer (pendrive → Mac)
 
@@ -209,7 +211,7 @@ archivo → tamaño + mtime + permisos; symlink → destino; carpeta → existe.
    puede tener datos en su caché aunque la escritura "terminó").
 7. **Verificar:** recorrer `D` de nuevo, después `M`, y exigir `D == M` en todo. Si no, error: no
    se borra nada de la Mac y el repo sigue `EnMac`.
-8. **Liberar la Mac:** renombrar `M` → `mac_root/.penapp/trash/<uuid>` (instantáneo: desde ahí
+8. **Liberar la Mac:** renombrar `M` → `mac_root/.penapp/rescate/<uuid>` (instantáneo: desde ahí
    nadie puede escribir por la ruta de `M`) y **recién ahí confirmar** que la copia movida sigue
    igual al recorrido de `M` del paso 7, sin git (los `.git` de los worktrees todavía apuntan a la
    ruta vieja): cada entrada con tipo/tamaño/mtime/permisos y cada carpeta leída para encontrar
@@ -220,10 +222,10 @@ archivo → tamaño + mtime + permisos; symlink → destino; carpeta → existe.
      borra solo) y vuelve la copia completa: devolver después una copia parcial borraría del
      pendrive todo lo que le falta. Si la copia no puede volver a `M`, va a `rescate/` (nunca se
      queda en la papelera, que se vacía sola).
-   - Si coincide: marcar `EnPendrive`, borrar la foto y vaciar la papelera **dentro del mismo job**
+    - Si coincide: mover esa carpeta a `trash/verified/<uuid>`, marcar `EnPendrive`, borrar la foto y vaciar solo `trash/verified` **dentro del mismo job**
      (fase "borrando de la Mac"; así ningún otro devolver la usa mientras se vacía). Al terminar
      avisa "✓ … volvió al pendrive y se borró de la Mac", o qué quedó sin borrar (se reintenta en
-     el próximo devolver). La papelera solo se vacía después de un devolver exitoso o al arrancar.
+      el próximo devolver). Los residuos antiguos de `trash/` no se borran automáticamente.
 9. **Worktrees:** reescribir los enlaces en `D` (§13).
 
 Si se desconecta el pendrive a mitad: se aborta, el repo sigue `EnMac` y la copia de la Mac está
@@ -388,7 +390,10 @@ archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de
 - **Izquierda: en esta Mac. Derecha: en el pendrive.** Cada proyecto es una tarjeta con logo,
   nombre y sus repos de ese lado. Un proyecto con repos repartidos aparece en las dos columnas, cada
   tarjeta con los suyos.
-- Cada repo: checkbox + estado. "Todos" marca todos. El botón de la tarjeta mueve los marcados (o
+- Cada repo: checkbox, rama del checkout de ese lado y estado. Si no se puede leer, se muestra
+  la última rama conocida, identificada como tal; si nunca se pudo leer, no se inventa una.
+  Las ramas se actualizan con los eventos y al enfocar la ventana, sin consultas periódicas.
+  "Todos" marca todos. El botón de la tarjeta mueve los marcados (o
   todos si no hay ninguno marcado) al otro lado.
 - **Barra de actividad** abajo: operación actual con progreso (archivos, bytes, MB/s, tiempo
   restante, cancelar), cola, y panel de logs desplegable con la salida de la preparación.
@@ -485,8 +490,8 @@ La elección del volumen en bienvenida todavía no está implementada.
 
 **Ir y volver no deja nada.** La foto y el log de un repo existen solo mientras está en la Mac: se
 borran juntos cuando deja de estarlo (devolver, "quedarme con la del pendrive", o si su copia
-desaparece), y al arrancar se borran los logs de proyectos que ya no están. La papelera propia se
-vacía en cada devolver. El WebView corre en modo `incognito` (sin caché ni datos de WebKit en
+desaparece sin residuos de recuperación). Solo la papelera verificada se vacía al devolver.
+Las copias en `rescate/` y la papelera anterior requieren revisión manual. El WebView corre en modo `incognito` (sin caché ni datos de WebKit en
 disco). Lo único que crece es el caché global del gestor de paquetes al preparar, y solo cuando
 cambia el lockfile (medido: 6 idas y vueltas de un repo con `npm ci` dejaron `~/.npm/_cacache`
 idéntico).
@@ -549,3 +554,22 @@ Del motor, con carpetas temporales (Mac y pendrive simulados), como mínimo:
   (corte entre crear el ZIP y mover el proyecto).
 - Varios pendrives (columna derecha por disco o pestañas).
 - "Guardar en el pendrive sin devolver".
+
+## CLI (incremento de consultas)
+
+El ejecutable de la app despacha `--pen` o el nombre `pen` antes de iniciar
+Tauri. `list` y `status` leen configuración y estado sin reconciliar ni escribir;
+el estado mostrado puede quedar desactualizado frente a cambios externos.
+`init` agrega un bloque delimitado a `AGENTS.md` en el checkout local mediante
+un temporal exclusivo y rename. `bring` y `return` usan la cola y preparación
+existentes, sin forzar conflictos ni cancelar preparación en curso.
+
+El arranque adquiere un `flock` persistente en el directorio de datos real antes de iniciar Tauri o reconciliar.
+El runtime común mantiene el lock mientras espera el fin de las colas; la UI
+espera si otro dueño sigue activo. El socket Unix vive en un directorio privado
+con nombre corto derivado de la ruta canónica y se retira únicamente bajo el lock.
+La admisión serializa la selección de rutas y la inserción en la cola frente a
+cambios de configuración y resolución de conflictos; no se mantiene durante el traslado. Un CLI usa el dueño
+existente o inicia el runtime headless; espera el resultado y drena las colas.
+Una desconexión después del envío se informa como resultado incierto, sin
+repetir automáticamente el traslado.

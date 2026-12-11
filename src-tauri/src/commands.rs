@@ -9,7 +9,7 @@ use crate::engine::{
 use crate::events::{Event, JobInfo, JobKind, RepoKey, Sink};
 use crate::library::{scan_repos, suggest_steps as suggest};
 use crate::setup::{SetupQueue, SetupStatus, expand_steps, resolve_shell_path};
-use crate::state::{Location, RepoState, delete_repo_data, reconcile, repo_key, save_snapshot};
+use crate::state::{BranchView, Location, RepoState, delete_repo_data, reconcile, repo_key, save_snapshot};
 use crate::worker::{Shared, Worker};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -22,6 +22,7 @@ const LOG_TAIL: usize = 200 * 1024;
 
 /// Todo lo que los comandos y el watcher comparten; se administra como `Arc<Core>`.
 pub struct Core {
+    pub admission: Mutex<()>,
     pub shared: Arc<Mutex<Shared>>,
     pub worker: Worker,
     pub setup: Arc<SetupQueue>,
@@ -67,6 +68,8 @@ pub struct RepoView {
     pub steps_in_worktrees: bool,
     pub setup: SetupStatus,
     pub pending_clean: bool,
+    pub branch_mac: Option<BranchView>,
+    pub branch_drive: Option<BranchView>,
 }
 
 #[derive(Serialize)]
@@ -127,7 +130,7 @@ fn vault_items(sh: &Shared) -> Vec<VaultItem> {
     items.into_values().collect()
 }
 
-fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec<String>) -> Result<View, String> {
+fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec<String>, branches: &BTreeMap<String, (Option<BranchView>, Option<BranchView>)>) -> Result<View, String> {
     let c = &sh.config;
     let d = c.drives.first().ok_or("No hay ningún disco configurado.")?;
     let status = drive_status(&d.root);
@@ -155,6 +158,8 @@ fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec
                         steps_in_worktrees: r.steps_in_worktrees,
                         setup: setup.status(&RepoKey { project: p.id.clone(), repo: r.path.clone() }),
                         pending_clean: st.is_some_and(|x| !x.pending_clean.is_empty()),
+                        branch_mac: branches.get(&key).and_then(|b| b.0.clone()),
+                        branch_drive: branches.get(&key).and_then(|b| b.1.clone()),
                     }
                 })
                 .collect(),
@@ -388,6 +393,14 @@ fn busy_err() -> String {
 /// Devuelve los avisos.
 fn commit(sh: &mut Shared, cfg: Config) -> Result<Vec<String>, String> {
     cfg.save(&sh.data_dir).map_err(s)?;
+    sh.state.branches.retain(|key, _| {
+        let Some((project, repo)) = key.split_once('/') else { return false };
+        let exists = cfg.projects.iter().any(|p| p.id == project && p.repos.iter().any(|r| r.path == repo));
+        match (sh.config.repo_paths(project, repo), cfg.repo_paths(project, repo)) {
+            (Ok(old), Ok(new)) => exists && old.mac == new.mac && old.drive == new.drive,
+            _ => false,
+        }
+    });
     sh.config = cfg;
     let Shared { data_dir, config, state } = sh;
     let warns = reconcile(config, state, data_dir, false);
@@ -714,6 +727,7 @@ pub fn do_read_log(data_dir: &Path, project: &str, repo: &str) -> Result<String,
 
 /// Cambió algo en `/Volumes`: reconciliar, avisar a la UI y limpiar lo pendiente si el pendrive volvió.
 pub fn on_volumes_changed(core: &Core) {
+    let _gate = core.admission.lock().unwrap_or_else(|e| e.into_inner());
     let (warns, clean, connected) = {
         let mut guard_sh = lock(&core.shared);
         let sh = &mut *guard_sh;
@@ -789,9 +803,41 @@ fn notify_repos(c: &Core, warns: Vec<String>) {
 #[tauri::command]
 pub async fn get_view(core: Cx<'_>) -> Result<View, String> {
     blocking_any(core, |c| {
-        let notices = std::mem::take(&mut *c.notices.lock().unwrap_or_else(|e| e.into_inner()));
-        let queue = c.worker.queue();
-        build_view(&lock(&c.shared), &c.setup, queue, notices)
+        let config = lock(&c.shared).config.clone();
+        let mut results = Vec::new();
+        for p in config.projects.iter().filter(|p| !config.archived.contains(&p.id)) {
+            for r in &p.repos {
+                if let Ok(paths) = config.repo_paths(&p.id, &r.path) {
+                    let mac = crate::engine::git::branch(&paths.mac, || c.setup.shell_path()).map_err(|_| ());
+                    let drive = if paths.drive_root.is_dir() {
+                        crate::engine::git::branch(&paths.drive, || c.setup.shell_path()).map_err(|_| ())
+                    } else {
+                        Err(())
+                    };
+                    results.push((p.id.clone(), r.path.clone(), paths, mac, drive));
+                }
+            }
+        }
+        let queue = c.worker.queue(); // antes de `shared`: `with_idle` toma la cola y después `shared`
+        let mut notices = std::mem::take(&mut *c.notices.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut sh = lock(&c.shared);
+        let before = sh.state.branches.clone();
+        let mut branches = BTreeMap::new();
+        for (project, repo, paths, mac, drive) in results {
+            if !sh.config.projects.iter().any(|p| p.id == project && p.repos.iter().any(|r| r.path == repo)) { continue; }
+            let Ok(current) = sh.config.repo_paths(&project, &repo) else { continue };
+            if current.mac != paths.mac || current.drive != paths.drive { continue; }
+            let key = repo_key(&project, &repo);
+            let m = sh.state.branch_view(&key, true, mac);
+            let d = sh.state.branch_view(&key, false, drive);
+            branches.insert(key, (m, d));
+        }
+        if sh.state.branches != before {
+            if let Err(e) = sh.state.save(&sh.data_dir) {
+                notices.push(format!("No pude guardar las últimas ramas: {e}"));
+            }
+        }
+        build_view(&sh, &c.setup, queue, notices, &branches)
     })
     .await
 }
@@ -841,6 +887,7 @@ pub async fn restore_project(core: Cx<'_>, id: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn save_settings(core: Cx<'_>, mac_root: String, drive_name: String, drive_root: String, excludes: Excludes) -> Result<(), String> {
     blocking(core, move |c| {
+        let _gate = c.admission.lock().unwrap_or_else(|e| e.into_inner());
         let queue = c.worker.queue();
         let w = do_save_settings(&mut lock(&c.shared), &queue, mac_root, drive_name, drive_root, excludes)?;
         notify_repos(c, w);
@@ -876,6 +923,7 @@ pub async fn set_theme(core: Cx<'_>, window: tauri::Window, theme: Theme) -> Res
 #[tauri::command]
 pub async fn save_project(core: Cx<'_>, id: Option<String>, name: String, dir: String, logo_src: Option<String>) -> Result<String, String> {
     blocking(core, move |c| {
+        let _gate = c.admission.lock().unwrap_or_else(|e| e.into_inner());
         let queue = c.worker.queue();
         let id = do_save_project(&mut lock(&c.shared), &queue, id, name, dir, logo_src)?;
         notify_repos(c, vec![]);
@@ -887,6 +935,7 @@ pub async fn save_project(core: Cx<'_>, id: Option<String>, name: String, dir: S
 #[tauri::command]
 pub async fn remove_project(core: Cx<'_>, id: String) -> Result<(), String> {
     blocking(core, move |c| {
+        let _gate = c.admission.lock().unwrap_or_else(|e| e.into_inner());
         let queue = c.worker.queue();
         let w = do_remove_project(&mut lock(&c.shared), &queue, &id)?;
         notify_repos(c, w);
@@ -907,6 +956,7 @@ pub async fn scan_project(core: Cx<'_>, id: String) -> Result<Vec<ScanItem>, Str
 #[tauri::command]
 pub async fn set_repos(core: Cx<'_>, id: String, repos: Vec<Repo>) -> Result<(), String> {
     blocking(core, move |c| {
+        let _gate = c.admission.lock().unwrap_or_else(|e| e.into_inner());
         let queue = c.worker.queue();
         let w = do_set_repos(&mut lock(&c.shared), &queue, &id, repos)?;
         notify_repos(c, w);
@@ -931,6 +981,7 @@ pub async fn suggest_steps(core: Cx<'_>, id: String, repo: String) -> Result<Vec
 #[tauri::command]
 pub async fn enqueue(core: Cx<'_>, kind: JobKind, project: String, repos: Vec<String>) -> Result<Vec<u64>, String> {
     blocking(core, move |c| {
+        let _gate = c.admission.lock().unwrap_or_else(|e| e.into_inner());
         let mut ids = vec![];
         for repo in repos {
             match c.worker.enqueue(kind.clone(), RepoKey { project: project.clone(), repo: repo.clone() }) {
@@ -964,6 +1015,7 @@ pub async fn dequeue(core: Cx<'_>, id: u64) -> Result<(), String> {
 #[tauri::command]
 pub async fn resolve_both(core: Cx<'_>, project: String, repo: String, keep_mac: bool) -> Result<(), String> {
     blocking(core, move |c| {
+        let _gate = c.admission.lock().unwrap_or_else(|e| e.into_inner());
         let clean = do_resolve_both(&c.shared, &c.worker.queue(), &project, &repo, keep_mac)?;
         if let Some(k) = clean {
             let _ = c.worker.enqueue(JobKind::Clean, k);
@@ -991,8 +1043,7 @@ pub async fn retry_setup(core: Cx<'_>, project: String, repo: String) -> Result<
         };
         let snap = walk(&p.mac, &ex, &Cancel::default()).map_err(s)?.snapshot;
         let wts = linked_worktrees(&p.mac, &snap).map_err(s)?;
-        no_transfer(&c.worker.queue(), &key)?; // de nuevo: el recorrido pudo tardar
-        c.setup.enqueue(key, expand_steps(&p.mac, &r.steps, r.steps_in_worktrees, &wts));
+        c.worker.enqueue_setup(key, expand_steps(&p.mac, &r.steps, r.steps_in_worktrees, &wts))?;
         Ok(())
     })
     .await
@@ -1356,6 +1407,17 @@ mod tests {
         let mut state = State::default();
         if let Some(l) = loc { state.repos.insert(repo_key("p", "r"), RepoState { location: l, pending_clean: vec![] }); }
         Fx { _t: t, mac, drive, m: Mutex::new(Shared { data_dir: data, config, state }) }
+    }
+
+    #[test]
+    fn changing_repo_directory_forgets_old_branches() {
+        let f = fx(None);
+        let mut sh = f.m.lock().unwrap();
+        sh.state.branch_view("p/r", true, Ok(Some("vieja".into())));
+        let mut cfg = sh.config.clone();
+        cfg.projects[0].dir = "otra".into();
+        commit(&mut sh, cfg).unwrap();
+        assert!(sh.state.branch_view("p/r", true, Err(())).is_none());
     }
 
     #[test] fn unique_id_appends_suffix() {

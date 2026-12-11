@@ -8,6 +8,8 @@ use crate::events::{Event, JobInfo, JobKind, JobResult, RepoKey, Sink};
 use crate::setup::{SetupQueue, SetupStatus, expand_steps};
 use crate::state::{Location, RepoState, State, delete_repo_data, load_snapshot, repo_key, save_snapshot};
 use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -28,6 +30,9 @@ struct Queues {
     current: Option<(JobInfo, Cancel, bool)>,
     next_id: u64,
     shutdown: bool,
+    waiters: HashMap<u64, Sender<(JobResult, Vec<String>)>>,
+    notices: HashMap<u64, Vec<String>>,
+    cli_jobs: HashSet<u64>,
 }
 
 impl Queues {
@@ -87,7 +92,22 @@ impl Worker {
     }
 
     pub fn enqueue(&self, kind: JobKind, repo: RepoKey) -> std::result::Result<u64, String> {
-        self.0.enqueue(kind, repo)
+        self.0.enqueue(kind, repo, None)
+    }
+
+    pub fn enqueue_cli(&self, kind: JobKind, repo: RepoKey) -> std::result::Result<Receiver<(JobResult, Vec<String>)>, String> {
+        let (tx, rx) = mpsc::channel();
+        self.0.enqueue(kind, repo, Some(tx))?;
+        Ok(rx)
+    }
+
+    pub fn enqueue_setup(&self, repo: RepoKey, runs: Vec<(PathBuf, String)>) -> std::result::Result<(), String> {
+        let q = self.0.lock_q();
+        if q.list().iter().any(|job| is_transfer(&job.kind) && job.repo == repo) {
+            return Err("Ese repo tiene un traslado en curso.".into());
+        }
+        self.0.setup.enqueue(repo, runs);
+        Ok(())
     }
 
     pub fn cancel_current(&self) {
@@ -102,7 +122,10 @@ impl Worker {
         q.normal.retain(|j| j.id != id);
         q.low.retain(|j| j.id != id);
         if q.normal.len() + q.low.len() != before {
+            if let Some(tx) = q.waiters.remove(&id) { let _ = tx.send((JobResult::Cancelled, vec![])); }
+            q.cli_jobs.remove(&id);
             self.0.queue_changed(&q);
+            self.0.cv.notify_all();
         }
     }
 
@@ -118,12 +141,19 @@ impl Worker {
         let mut shared = self.0.lock_shared();
         f(&mut shared)
     }
+
+    pub fn wait_idle(&self) {
+        let mut q = self.0.lock_q();
+        while q.current.is_some() || !q.normal.is_empty() || !q.low.is_empty() {
+            q = self.0.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
         self.0.lock_q().shutdown = true;
-        self.0.cv.notify_one();
+        self.0.cv.notify_all();
     }
 }
 
@@ -141,10 +171,16 @@ impl Inner {
     }
 
     fn notice(&self, message: String) {
+        let mut q = self.lock_q();
+        if let Some(id) = q.current.as_ref().map(|c| c.0.id)
+            && q.waiters.contains_key(&id) {
+            q.notices.entry(id).or_default().push(message.clone());
+        }
+        drop(q);
         self.sink.emit(Event::Notice { message });
     }
 
-    fn enqueue(&self, kind: JobKind, repo: RepoKey) -> std::result::Result<u64, String> {
+    fn enqueue(&self, kind: JobKind, repo: RepoKey, waiter: Option<Sender<(JobResult, Vec<String>)>>) -> std::result::Result<u64, String> {
         let mut q = self.lock_q();
         if is_transfer(&kind) {
             let same = |j: &JobInfo| is_transfer(&j.kind) && j.repo == repo;
@@ -163,15 +199,19 @@ impl Inner {
         q.next_id += 1;
         let info = JobInfo { id: q.next_id, kind, repo };
         let id = info.id;
+        if let Some(waiter) = waiter {
+            q.waiters.insert(id, waiter);
+            q.cli_jobs.insert(id);
+        }
         if is_transfer(&info.kind) { q.normal.push_back(info) } else { q.low.push_back(info) }
         self.queue_changed(&q);
-        self.cv.notify_one();
+        self.cv.notify_all();
         Ok(id)
     }
 
     fn run_loop(&self) {
         loop {
-            let (info, cancel) = {
+            let (info, cancel, cli) = {
                 let mut q = self.lock_q();
                 loop {
                     if q.shutdown {
@@ -181,21 +221,26 @@ impl Inner {
                         let cancel = Cancel::default();
                         q.current = Some((info.clone(), cancel.clone(), false));
                         self.queue_changed(&q);
-                        break (info, cancel);
+                        let cli = q.cli_jobs.contains(&info.id);
+                        break (info, cancel, cli);
                     }
                     q = self.cv.wait(q).unwrap_or_else(|e| e.into_inner());
                 }
             };
             self.sink.emit(Event::JobStarted { job: info.clone() });
-            let result = self.run_job(&info, &cancel);
+            let result = self.run_job(&info, &cancel, cli);
             let mut q = self.lock_q();
             let preempted = q.current.take().is_some_and(|c| c.2);
             if preempted && matches!(info.kind, JobKind::Clean) {
                 q.low.push_front(info);
             } else {
+                let notices = q.notices.remove(&info.id).unwrap_or_default();
+                if let Some(tx) = q.waiters.remove(&info.id) { let _ = tx.send((result.clone(), notices)); }
+                q.cli_jobs.remove(&info.id);
                 self.sink.emit(Event::JobFinished { job: info, result });
             }
             self.queue_changed(&q);
+            self.cv.notify_all();
         }
     }
 
@@ -238,12 +283,15 @@ impl Inner {
         self.sink.emit(Event::ReposChanged);
     }
 
-    fn run_job(&self, job: &JobInfo, cancel: &Cancel) -> JobResult {
+    fn run_job(&self, job: &JobInfo, cancel: &Cancel, cli: bool) -> JobResult {
         let err = |m: String| JobResult::Error { message: m };
         let cx = match self.context(&job.repo) {
             Ok(c) => c,
             Err(m) => return err(m),
         };
+        if cx.stored.as_ref().is_some_and(|s| s.location == Location::Mac) && !cx.p.mac.exists() {
+            return err(format!("Falta la copia de la Mac. Revisá {} y abrí la app para recuperar el repo antes de continuar.", cx.p.mac_root.join(".penapp/rescate").display()));
+        }
         if !cx.p.drive_root.is_dir() {
             return match job.kind {
                 JobKind::Clean => JobResult::Cancelled,
@@ -253,7 +301,7 @@ impl Inner {
         let progress = self.progress_fn(job);
         let res = match job.kind {
             JobKind::Bring => self.bring(job, &cx, &progress, cancel),
-            JobKind::Return { use_mac } => self.give_back(job, &cx, use_mac, &progress, cancel),
+            JobKind::Return { use_mac } => self.give_back(job, &cx, use_mac, cli, &progress, cancel),
             JobKind::Clean => self.clean(job, &cx, cancel),
         };
         match res {
@@ -307,17 +355,20 @@ impl Inner {
             self.setup.enqueue(k.clone(), expand_steps(&cx.p.mac, &cx.repo.steps, cx.repo.steps_in_worktrees, &wts));
         }
         if !out.regen_dirs.is_empty() {
-            let _ = self.enqueue(JobKind::Clean, k.clone());
+            let _ = self.enqueue(JobKind::Clean, k.clone(), None);
         }
         Ok(JobResult::Ok)
     }
 
-    fn give_back(&self, job: &JobInfo, cx: &Ctx, use_mac: bool, progress: &(dyn Fn(&Progress) + Sync), cancel: &Cancel) -> engine::Result<JobResult> {
+    fn give_back(&self, job: &JobInfo, cx: &Ctx, use_mac: bool, cli: bool, progress: &(dyn Fn(&Progress) + Sync), cancel: &Cancel) -> engine::Result<JobResult> {
         let k = &job.repo;
         if cx.stored.as_ref().map(|s| s.location) != Some(Location::Mac) {
             return Ok(JobResult::Error { message: "Ese repo no está en la Mac.".into() });
         }
         if matches!(self.setup.status(k), SetupStatus::Queued | SetupStatus::Running { .. }) {
+            if cli {
+                return Ok(JobResult::Error { message: "La preparación sigue en curso; esperá a que termine antes de devolver.".into() });
+            }
             self.setup.cancel(k);
             for _ in 0..200 {
                 if !matches!(self.setup.status(k), SetupStatus::Running { .. }) {
@@ -343,7 +394,7 @@ impl Inner {
                     self.notice(w);
                 }
                 // En el mismo hilo de la cola: ningún otro devolver usa la papelera mientras se vacía.
-                let trash = cx.p.mac_root.join(".penapp").join("trash");
+                let trash = cx.p.mac_root.join(".penapp").join("trash/verified");
                 progress(&Progress { phase: Phase::Deleting, files_done: 0, files_total: 0, bytes_done: 0, bytes_total: 0 });
                 match engine::purge_dir_contents(&trash, &cx.p.mac_root) {
                     Ok(()) => self.notice(format!("✓ {}: volvió al pendrive y se borró de la Mac.", cx.label)),
@@ -477,6 +528,9 @@ mod tests {
     #[test]
     fn return_job_moves_repo_back_and_clears_state() {
         let t = setup(&["core"]);
+        let legacy = t.mac.parent().unwrap().join(".penapp/trash/antiguo");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("único"), "no borrar").unwrap();
         t.worker.enqueue(JobKind::Bring, key("core")).unwrap();
         wait_finished(&t.sink, 2);
         write(&t.mac, "core/a.txt", "editado");
@@ -489,7 +543,8 @@ mod tests {
         assert!(!t.data.join("snapshots/p/core/snapshot.json").exists());
         // la papelera se vacía antes de terminar el job, y se avisa
         let trash = t.mac.parent().unwrap().join(".penapp/trash");
-        assert_eq!(std::fs::read_dir(&trash).unwrap().count(), 0);
+        assert_eq!(std::fs::read_to_string(legacy.join("único")).unwrap(), "no borrar");
+        assert_eq!(std::fs::read_dir(trash.join("verified")).unwrap().count(), 0);
         let ev = t.sink.events();
         assert!(ev.iter().any(|e| matches!(e, Event::Progress { progress, .. } if progress.phase == engine::Phase::Deleting)));
         assert!(ev.iter().any(|e| matches!(e, Event::Notice { message } if message == "✓ P/core: volvió al pendrive y se borró de la Mac.")), "{ev:?}");
@@ -510,6 +565,24 @@ mod tests {
         let t = setup(&["core"]);
         t.worker.enqueue(JobKind::Bring, key("core")).unwrap();
         assert!(t.worker.enqueue(JobKind::Return { use_mac: false }, key("core")).is_err());
+    }
+
+    #[test]
+    fn removing_queued_cli_job_notifies_waiter() {
+        let t = setup(&["core"]);
+        let worker = Worker(Arc::new(Inner {
+            q: Mutex::default(), cv: Condvar::new(), shared: t.shared.clone(),
+            sink: t.sink.clone(), setup: t.worker.0.setup.clone(),
+        }));
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut q = worker.0.lock_q();
+            q.normal.push_back(JobInfo { id: 123, kind: JobKind::Bring, repo: key("core") });
+            q.waiters.insert(123, tx);
+            q.cli_jobs.insert(123);
+        }
+        worker.remove(123);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().0, JobResult::Cancelled);
     }
 
     #[test]

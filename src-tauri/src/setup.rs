@@ -240,6 +240,10 @@ struct Inner {
 }
 
 impl Inner {
+    fn shell_path(&self) -> &str {
+        self.path_env.as_deref().unwrap_or_else(|| self.resolved_path.get_or_init(resolve_shell_path))
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -277,6 +281,7 @@ impl Inner {
             if st.queue.iter().any(|(r, _)| *r == repo) {
                 self.set_status(&mut st, &repo, SetupStatus::Queued);
             }
+            self.cv.notify_all();
         }
     }
 
@@ -299,10 +304,7 @@ impl Inner {
                 let status = SetupStatus::Running { step: i + 1, total, cmd: cmd.clone() };
                 self.set_status(&mut st, repo, status);
             }
-            let path_env = match &self.path_env {
-                Some(p) => p.as_str(),
-                None => self.resolved_path.get_or_init(resolve_shell_path),
-            };
+            let path_env = self.shell_path();
             let mut buf: Vec<String> = Vec::new();
             let mut last = Instant::now();
             let flush = |buf: &mut Vec<String>| {
@@ -335,7 +337,7 @@ impl Inner {
 pub struct SetupQueue(Arc<Inner>);
 
 impl SetupQueue {
-    /// `path_env = None`: se resuelve con el shell del usuario al primer job (en el hilo de preparación).
+    /// `path_env = None`: se resuelve con el shell del usuario cuando se necesita por primera vez.
     pub fn start(path_env: Option<String>, logs_dir: PathBuf, sink: Arc<dyn Sink>) -> SetupQueue {
         let inner = Arc::new(Inner { state: Mutex::default(), cv: Condvar::new(), path_env, resolved_path: OnceLock::new(), logs_dir, sink });
         let worker = inner.clone();
@@ -343,11 +345,16 @@ impl SetupQueue {
         SetupQueue(inner)
     }
 
+    pub fn shell_path(&self) -> &str {
+        self.0.shell_path()
+    }
+
     pub fn enqueue(&self, repo: RepoKey, runs: Runs) {
         let mut st = self.0.lock();
         st.queue.retain(|(r, _)| *r != repo);
         if runs.is_empty() {
             self.0.set_status(&mut st, &repo, SetupStatus::Done);
+            self.0.cv.notify_all();
             return;
         }
         let is_running = st.running.as_ref().is_some_and(|(r, _)| *r == repo);
@@ -355,7 +362,7 @@ impl SetupQueue {
         if !is_running {
             self.0.set_status(&mut st, &repo, SetupStatus::Queued);
         }
-        self.0.cv.notify_one();
+        self.0.cv.notify_all();
     }
 
     pub fn cancel(&self, repo: &RepoKey) {
@@ -368,12 +375,20 @@ impl SetupQueue {
             _ if removed => self.0.set_status(&mut st, repo, SetupStatus::Idle),
             _ => {}
         }
+        self.0.cv.notify_all();
     }
 
     /// ¿Hay algo preparándose o en cola?
     pub fn busy(&self) -> bool {
         let st = self.0.lock();
         st.running.is_some() || !st.queue.is_empty()
+    }
+
+    pub fn wait_idle(&self) {
+        let mut st = self.0.lock();
+        while st.running.is_some() || !st.queue.is_empty() {
+            st = self.0.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     pub fn status(&self, repo: &RepoKey) -> SetupStatus {
@@ -384,7 +399,7 @@ impl SetupQueue {
 impl Drop for SetupQueue {
     fn drop(&mut self) {
         self.0.lock().shutdown = true;
-        self.0.cv.notify_one();
+        self.0.cv.notify_all();
     }
 }
 
