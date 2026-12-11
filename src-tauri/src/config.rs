@@ -61,6 +61,8 @@ pub struct Config {
     pub excludes: Excludes,
     pub projects: Vec<Project>,
     pub theme: Theme,
+    /// Ids de proyectos archivados en Vault: salen de la biblioteca, pero conservan su config y su estado.
+    pub archived: std::collections::BTreeSet<String>,
 }
 
 impl Default for Config {
@@ -76,6 +78,7 @@ impl Default for Config {
             excludes: Excludes::default(),
             projects: vec![],
             theme: Theme::Auto,
+            archived: Default::default(),
         }
     }
 }

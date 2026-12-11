@@ -1,7 +1,7 @@
 <script lang="ts">
   import { ask, open } from '@tauri-apps/plugin-dialog'
   import { getVersion } from '@tauri-apps/api/app'
-  import { checkUpdate, saveSettings, setTheme, type Theme } from '../api'
+  import { checkUpdate, getView, migrateDrive, saveSettings, setTheme, type Theme } from '../api'
   import { installUpdate, refresh, store } from '../store.svelte'
   import Modal from './Modal.svelte'
 
@@ -20,6 +20,7 @@
   let dirs = $state(v.excludes.dirs.join('\n'))
   let files = $state(v.excludes.files.join('\n'))
   let error = $state('')
+  let migrating = $state(false)
   let theme = $state(v.theme)
 
   // se aplica al toque, sin esperar a Guardar (que se bloquea con repos en la Mac)
@@ -89,6 +90,21 @@
       error = String(e)
     }
   }
+
+  async function migrate() {
+    if (!(await ask('Se moverá toda la carpeta actual al nuevo formato penapp/workdir del mismo pendrive. Cerrá los procesos que usen estos archivos y devolvé todos los repos antes de continuar.', { title: 'Migrar biblioteca', kind: 'warning', okLabel: 'Migrar', cancelLabel: 'Cancelar' }))) return
+    migrating = true
+    error = ''
+    try {
+      await migrateDrive()
+      driveRoot = (await getView()).drive.root
+      await refresh()
+    } catch (e) {
+      error = String(e)
+    } finally {
+      migrating = false
+    }
+  }
 </script>
 
 <Modal title={welcome ? '¡Bienvenido a PENAPP!' : 'Ajustes'} onclose={close}>
@@ -104,6 +120,10 @@
   <label>Carpeta de proyectos en el pendrive
     <span class="field"><input type="text" bind:value={driveRoot} /><button onclick={pickDrive}>Elegir…</button></span>
   </label>
+  {#if !welcome && !driveRoot.endsWith('/penapp/workdir')}
+    <p class="muted">Tu biblioteca usa el formato anterior. Migrala al nuevo formato antes de usar Vault.</p>
+    <button disabled={migrating} onclick={migrate}>{migrating ? 'Migrando…' : 'Migrar biblioteca…'}</button>
+  {/if}
   <label>Carpetas regenerables (no viajan y al traer se borran del pendrive), una por línea
     <textarea rows="4" bind:value={dirs}></textarea>
   </label>
@@ -132,7 +152,7 @@
   {#if error}<p class="err">{error}</p>{/if}
   {#snippet footer()}
     {#if !welcome}<button onclick={close}>Cancelar</button>{/if}
-    <button class="primary" onclick={save}>Guardar</button>
+    <button class="primary" disabled={migrating} onclick={save}>Guardar</button>
   {/snippet}
 </Modal>
 

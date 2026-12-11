@@ -1,0 +1,101 @@
+//! Vault al arrancar: concilia lo archivado con lo que hay en el pendrive y libera árboles verificados.
+use crate::{config::Config, engine::{self, paths::check_rel}};
+use std::{fs, io, path::{Path, PathBuf}};
+
+/// `(workdir, vault)` del disco si tiene el layout `penapp/workdir` y está presente.
+pub fn layout(cfg: &Config, drive_id: &str) -> Option<(PathBuf, PathBuf)> {
+    let root = &cfg.drives.iter().find(|d| d.id == drive_id)?.root;
+    let volume = root.parent()?.parent()?;
+    (*root == volume.join("penapp/workdir") && root.is_dir()).then(|| (root.clone(), volume.join("penapp/vault")))
+}
+
+fn exists(p: &Path) -> Option<bool> {
+    match fs::symlink_metadata(p) {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// ZIP presente y carpeta ausente → archivado (por si el corte fue entre el ZIP y la config);
+/// sin ZIP y con carpeta → ya no está archivado. Solo toca la lista `archived`; devuelve si cambió.
+pub fn sync_archived(cfg: &mut Config) -> bool {
+    let mut changed = false;
+    for p in cfg.projects.clone() {
+        let Some((workdir, vault)) = layout(cfg, &p.drive_id) else { continue };
+        if p.id.contains('/') || check_rel(&p.id).is_err() || check_rel(&p.dir).is_err() { continue; }
+        let zip = exists(&vault.join(format!("{}.zip", p.id)));
+        let dir = exists(&workdir.join(&p.dir));
+        match (cfg.archived.contains(&p.id), zip, dir) {
+            (false, Some(true), Some(false)) => changed |= cfg.archived.insert(p.id.clone()),
+            (true, Some(false), Some(true)) => changed |= cfg.archived.remove(&p.id),
+            _ => {}
+        }
+    }
+    changed
+}
+
+/// Vacía `penapp/vault/.penapp-verified` (nunca `.penapp-pending`) de los discos montados.
+pub fn purge_verified(cfg: &Config) -> Vec<String> {
+    let mut warns = Vec::new();
+    for d in &cfg.drives {
+        let Some((_, vault)) = layout(cfg, &d.id) else { continue };
+        let verified = vault.join(".penapp-verified");
+        if !fs::symlink_metadata(&verified).is_ok_and(|m| m.is_dir()) { continue; }
+        let volume = vault.parent().and_then(Path::parent).unwrap_or(&vault);
+        let mounted = fs::File::open(volume).map_err(|e| e.to_string())
+            .and_then(|fd| engine::migration::check_mount(&fd, volume).map_err(|e| e.to_string()));
+        if let Err(e) = mounted {
+            warns.push(format!("No purgué {}: {e}", verified.display()));
+        } else if let Err(e) = engine::purge_dir_contents(&verified, &vault) {
+            warns.push(format!("No pude liberar el espacio de {}: {e}", verified.display()));
+        }
+    }
+    warns
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Drive, Project};
+
+    fn cfg(root: &Path) -> Config {
+        Config {
+            drives: vec![Drive { id: "main".into(), name: "d".into(), root: root.join("penapp/workdir") }],
+            projects: vec![Project { id: "p".into(), name: "P".into(), logo: None, drive_id: "main".into(), dir: "P".into(), repos: vec![] }],
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn marks_orphan_zip_as_archived_and_unmarks_after_restore() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("penapp/workdir")).unwrap();
+        fs::create_dir_all(root.join("penapp/vault")).unwrap();
+        let mut c = cfg(&root);
+        assert!(!sync_archived(&mut c));
+        fs::write(root.join("penapp/vault/p.zip"), "zip").unwrap();
+        assert!(sync_archived(&mut c) && c.archived.contains("p"));
+        // ZIP y carpeta a la vez (restauración cortada): no se decide nada
+        fs::create_dir(root.join("penapp/workdir/P")).unwrap();
+        assert!(!sync_archived(&mut c) && c.archived.contains("p"));
+        fs::remove_file(root.join("penapp/vault/p.zip")).unwrap();
+        assert!(sync_archived(&mut c) && c.archived.is_empty());
+    }
+
+    #[test]
+    fn purges_only_verified_and_keeps_pending() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let vault = root.join("penapp/vault");
+        fs::create_dir_all(root.join("penapp/workdir")).unwrap();
+        fs::create_dir_all(vault.join(".penapp-verified/p/sub")).unwrap();
+        fs::create_dir_all(vault.join(".penapp-pending/p.archivar")).unwrap();
+        fs::write(vault.join(".penapp-verified/p/sub/f"), "x").unwrap();
+        fs::write(vault.join(".penapp-pending/p.archivar/f"), "y").unwrap();
+        assert!(purge_verified(&cfg(&root)).is_empty());
+        assert!(vault.join(".penapp-verified").is_dir() && !vault.join(".penapp-verified/p").exists());
+        assert!(vault.join(".penapp-pending/p.archivar/f").exists());
+    }
+}

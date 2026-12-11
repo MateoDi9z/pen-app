@@ -85,6 +85,7 @@
     {/if}
   {/if}
   <button onclick={() => (store.dialog = { kind: 'project', id: null })}>+ Proyecto</button>
+  <button onclick={() => (store.dialog = { kind: 'vault' })}>Vault</button>
   <button onclick={() => (store.dialog = { kind: 'settings' })} aria-label="Ajustes">⚙</button>
 </header>
 

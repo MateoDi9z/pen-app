@@ -144,7 +144,7 @@ fn list(data: &Path, filter: Option<&String>) -> Result<(), String> {
     let config = load_config(data)?;
     let state = State::load(data).map_err(|e| format!("No pude leer el estado: {e}"))?;
     let filter = filter.map(|s| s.to_lowercase());
-    for project in &config.projects {
+    for project in config.projects.iter().filter(|p| !config.archived.contains(&p.id)) {
         for repo in &project.repos {
             let id = repo_key(&project.id, &repo.path);
             if filter.as_ref().is_some_and(|f| !format!("{id} {} {}", project.name, repo.name.as_deref().unwrap_or("")).to_lowercase().contains(f)) { continue; }

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::thread::JoinHandle;
 use std::time::Duration;
-use crate::{commands::Core, config::Config, events::{Sink, JobKind, JobResult, RepoKey}, setup::{SetupQueue, SetupStatus}, state::{State, reconcile, repo_key}, worker::{Shared, Worker}, engine::fsutil::{free_bytes, human_bytes}};
+use crate::{commands::Core, config::Config, events::{Sink, JobKind, JobResult, RepoKey}, setup::{SetupQueue, SetupStatus}, state::{State, repo_key}, worker::{Shared, Worker}, engine::fsutil::{free_bytes, human_bytes}};
 use std::sync::Mutex;
 
 const MAX_MESSAGE: usize = 64 * 1024;
@@ -114,16 +114,15 @@ impl Runtime {
         let setup = Arc::new(SetupQueue::start(None, data.join("logs"), sink.clone()));
         let shared = Arc::new(Mutex::new(Shared { data_dir: data, config, state }));
         let worker = Worker::start(shared.clone(), sink.clone(), setup.clone());
-        Ok(Self { core: Arc::new(Core { admission: Mutex::new(()), shared, worker, setup, sink, notices: Mutex::new(notices), watcher: Mutex::new(None) }), _lock: owner._lock.try_clone()? })
+        Ok(Self { core: Arc::new(Core { admission: Mutex::new(()), shared, worker, setup, sink, notices: Mutex::new(notices), watcher: Mutex::new(None), migration_gate: Mutex::new(()) }), _lock: owner._lock.try_clone()? })
     }
 
     pub fn headless(owner: &Owner, data: &Path, sink: Arc<dyn Sink>) -> io::Result<Self> {
         if owner.data != data.canonicalize()? { return Err(io::Error::other("El lock no corresponde a los datos.")); }
         if !data.join("config.json").is_file() { return Err(io::Error::other("PENAPP todavía no está configurado.")); }
-        let config = Config::load(data).map_err(io::Error::other)?;
+        let mut config = Config::load(data).map_err(io::Error::other)?;
         let mut state = State::load(data).map_err(io::Error::other)?;
-        let notices = reconcile(&config, &mut state, data, true);
-        state.save(data).map_err(io::Error::other)?;
+        let notices = crate::startup_reconcile(data, &mut config, &mut state).map_err(io::Error::other)?;
         Self::from_loaded(owner, data.to_path_buf(), config, state, sink, notices)
     }
 
@@ -209,10 +208,15 @@ fn handle_inner(core: &Arc<Core>, message: &str) -> Result<String, String> {
         _ => return Err("Operación desconocida.".into()),
     };
     let (key, paths, before_mac, before_drive, rx) = {
+        let _migration = core.migration_gate.lock().unwrap_or_else(|e| e.into_inner());
         let _gate = core.admission.lock().unwrap_or_else(|e| e.into_inner());
         let sh = core.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if sh.data_dir.join("migration.json").exists() {
+            return Err("Hay una migración pendiente; abrí PENAPP con el pendrive conectado.".into());
+        }
         let (p, r) = sh.config.projects.iter().flat_map(|p| p.repos.iter().map(move |r| (p, r)))
             .find(|(p, r)| repo_key(&p.id, &r.path) == id).ok_or("ID desconocido: consultá `pen list`.")?;
+        if sh.config.archived.contains(&p.id) { return Err("Ese proyecto está archivado en Vault; restauralo desde la app.".into()); }
         let key = RepoKey { project: p.id.clone(), repo: r.path.clone() };
         let paths = sh.config.repo_paths(&p.id, &r.path).map_err(|e| e.to_string())?;
         drop(sh);

@@ -5,9 +5,11 @@ pub mod drive;
 pub mod engine;
 pub mod events;
 pub mod library;
+pub mod migration;
 pub mod runtime;
 pub mod setup;
 pub mod state;
+pub mod vault;
 pub mod worker;
 
 use config::Config;
@@ -38,6 +40,17 @@ fn load_or_quarantine<T: Default>(data_dir: &Path, file: &str, what: &str, load:
     })
 }
 
+pub(crate) fn startup_reconcile(data: &Path, config: &mut Config, state: &mut State) -> engine::Result<Vec<String>> {
+    migration::recover(data, config)?;
+    if vault::sync_archived(config) {
+        config.save(data)?;
+    }
+    let mut notices = reconcile(config, state, data, true);
+    notices.extend(vault::purge_verified(config));
+    state.save(data)?;
+    Ok(notices)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let data_dir = match cli::data_dir() {
@@ -57,14 +70,14 @@ pub fn run() {
             }
             std::fs::create_dir_all(&data_dir)?;
             let mut notices = Vec::new();
-            let config: Config = load_or_quarantine(&data_dir, "config.json", "la config", Config::load, &mut notices);
+            let mut config: Config = load_or_quarantine(&data_dir, "config.json", "la config", Config::load, &mut notices);
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_theme(commands::native_theme(config.theme)); // cosmético: si falla, queda el del sistema
             }
             let mut state: State = load_or_quarantine(&data_dir, "state.json", "el estado", State::load, &mut notices);
-            notices.extend(reconcile(&config, &mut state, &data_dir, true));
-            if let Err(e) = state.save(&data_dir) {
-                notices.push(e.to_string());
+            match startup_reconcile(&data_dir, &mut config, &mut state) {
+                Ok(warnings) => notices.extend(warnings),
+                Err(e) => notices.push(format!("Migración pendiente: {e}")),
             }
             let sink: Arc<dyn Sink> = Arc::new(TauriSink(app.handle().clone()));
             let runtime = runtime::Runtime::from_loaded(&owner, data_dir.clone(), config, state, sink, notices)?;
@@ -84,6 +97,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_view,
             commands::save_settings,
+            commands::migrate_drive,
+            commands::archive_project,
+            commands::restore_project,
+            commands::retry_vault_op,
             commands::set_theme,
             commands::save_project,
             commands::remove_project,

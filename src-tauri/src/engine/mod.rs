@@ -4,11 +4,13 @@ pub mod copy;
 pub mod error;
 pub mod fsutil;
 pub mod git;
+pub mod migration;
 pub mod give_back;
 pub mod paths;
 pub mod progress;
 pub mod snapshot;
 pub mod walk;
+pub mod vault;
 #[cfg(test)]
 pub mod testutil;
 

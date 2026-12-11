@@ -34,8 +34,7 @@ traer/devolver un repo, varios o todos.
 ## 3. Fuera de alcance en v1 (para después)
 
 - **Gestor de `.env` / secretos.** En v1 los `.env` viajan como cualquier archivo.
-- **Compresión / archivado** de proyectos que no se usan seguido. El estado de un repo se modela
-  como enum para poder sumar `Archivado` después sin reescribir.
+- **Compresión automática** de proyectos que no se usan seguido (Vault es manual; ver §20).
 - **Varios pendrives.** El modelo ya guarda una lista de discos y cada proyecto apunta a uno; la UI
   de v1 muestra uno solo.
 - Botón "guardar en el pendrive sin devolver" (backup a mitad del día). Sale casi gratis con el
@@ -449,6 +448,45 @@ En `~/Library/Application Support/<identifier>/`:
 - `state.json`: estado de cada repo.
 - `snapshots/<proyecto>/<repo>/snapshot.json`: fotos (el repo puede ser una ruta anidada o `.`).
 - `logos/`, `logs/<proyecto>/<repo>/setup.log`.
+- `migration.json`: intención de migración pendiente, con rutas, identidad y worktrees internos.
+
+En Ajustes se puede migrar explícitamente la raíz anterior completa a `penapp/workdir`, en el mismo
+volumen, y se prepara `penapp/vault`. El intent se guarda antes del rename y un marcador identifica
+el árbol movido; al arrancar se repara y se adopta solo el destino identificado. Si no se puede
+comprobar, se conserva el intent y no se reconcilia ni se purga staging. Se bloquean préstamos,
+copias en ambos lados, trabajos y preparaciones. Los worktrees fuera de su repo bloquean la migración.
+Cada escritura de reparación de worktrees tras migrar comprueba antes que el volumen siga siendo el
+mismo (montaje y dispositivo); si falla, el intent se conserva y el próximo arranque lo reintenta.
+La elección del volumen en bienvenida todavía no está implementada.
+
+**Vault** (`penapp/vault/<id>.zip`, manual, un proyecto entero del pendrive):
+- *Archivar* exige: ningún repo prestado ni con copia en la Mac, cola y preparaciones ociosas,
+  ningún worktree fuera del proyecto y ningún proceso con archivos abiertos ahí. Se crea el ZIP
+  (temporal + rename sin pisar, verificado en streaming contra el origen), se mueve el proyecto
+  entero con `renameatx_np(EXCL)` a un staging propio del mismo volumen (`.penapp-pending`), se
+  re-verifica contra el ZIP y recién ahí pasa a `.penapp-verified`. Confirmado eso, se borra ese
+  árbol (`purge_verified`: solo hijos de `.penapp-verified`, con las guardas de `remove_tree`, sin
+  seguir symlinks); si el borrado falla, solo se avisa con la ruta (el ZIP ya está). Al arrancar con
+  el pendrive montado se vacía `.penapp-verified` igual que `trash`; `.penapp-pending` nunca se
+  purga. Si algo falla, el proyecto vuelve a su lugar sin pisar nada; si no puede, se avisa dónde quedó.
+- Un proyecto archivado se marca en `config.archived` (ids; escritura atómica): sale de la biblioteca
+  y de `reconcile`, pero se conservan su config, estado y fotos. Restaurar lo desmarca. Si el corte
+  fue entre el ZIP y la config, al arrancar (o al montar) ZIP presente + carpeta ausente lo marca, y
+  sin ZIP + carpeta presente lo desmarca. ZIP y carpeta a la vez no se decide solo.
+- Operaciones cortadas: `<id>.archivar` / `<id>.restaurar` en `.penapp-pending` aparecen en el diálogo
+  Vault con *Reintentar*. Un archivado cortado recalcula los excluidos (seguro: se verifica byte a
+  byte contra el ZIP), completa o devuelve el árbol al workdir sin pisar; sin ZIP solo lo devuelve.
+  Una restauración reusa el staging solo si es idéntico al ZIP y nunca lo borra: si difiere, avisa
+  con la ruta.
+- Solo se omiten del ZIP directorios de `excludes` sin archivos versionados (`tracked_under`), sin
+  `.git` anidado y fuera de `.git`; nunca archivos sueltos. El mismo conjunto filtra la verificación
+  del origen; el staging extraído se verifica sin filtro.
+- *Restaurar*: extrae a staging, verifica, publica con rename sin pisar, repara los worktrees
+  internos (`repair_worktrees`) y solo entonces retira el ZIP exacto (mismo inodo/mtime). Si falla
+  antes de publicar, el ZIP queda intacto. Si quedaron ZIP y destino por un corte, se completa solo
+  si el destino coincide byte a byte con el ZIP; si no, se avisa sin borrar.
+- La UI: botón *Vault* en la cabecera (lista de ZIPs con *Restaurar*) y *Archivar en Vault* en
+  Editar proyecto.
 
 **Ir y volver no deja nada.** La foto y el log de un repo existen solo mientras está en la Mac: se
 borran juntos cuando deja de estarlo (devolver, "quedarme con la del pendrive", o si su copia
@@ -511,7 +549,9 @@ Del motor, con carpetas temporales (Mac y pendrive simulados), como mínimo:
 ## 24. Futuro
 
 - Gestor de `.env` / secretos.
-- Archivado comprimido de proyectos fríos en el pendrive (estado `Archivado`).
+- Vault: archivado comprimido de proyectos fríos en el pendrive (estado `Archivado`).
+  Falta: archivado automático por antigüedad y un flujo para ZIP + proyecto presentes sin staging
+  (corte entre crear el ZIP y mover el proyecto).
 - Varios pendrives (columna derecha por disco o pestañas).
 - "Guardar en el pendrive sin devolver".
 

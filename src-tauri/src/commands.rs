@@ -31,6 +31,7 @@ pub struct Core {
     pub notices: Mutex<Vec<String>>,
     /// Mantiene vivo el watcher de `/Volumes`.
     pub watcher: Mutex<Option<notify::RecommendedWatcher>>,
+    pub migration_gate: Mutex<()>,
 }
 
 fn lock(m: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -90,8 +91,43 @@ pub struct View {
     pub excludes: Excludes,
     pub theme: Theme,
     pub projects: Vec<ProjectView>,
+    pub vault: Vec<VaultItem>,
     pub queue: Vec<JobInfo>,
     pub notices: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct VaultItem {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub has_zip: bool,
+    /// `archivar` o `restaurar` si quedó una operación cortada.
+    pub pending: Option<String>,
+    pub pending_path: Option<String>,
+}
+
+/// ZIPs y operaciones cortadas de `penapp/vault`; si no se puede leer, la lista queda vacía.
+fn vault_items(sh: &Shared) -> Vec<VaultItem> {
+    let Some(drive) = sh.config.drives.first() else { return vec![] };
+    let Some((_, vault)) = crate::vault::layout(&sh.config, &drive.id) else { return vec![] };
+    let name_of = |id: &str| sh.config.projects.iter().find(|p| p.id == id).map_or_else(|| id.to_string(), |p| p.name.clone());
+    let mut items: BTreeMap<String, VaultItem> = BTreeMap::new();
+    let item = |id: &str| VaultItem { id: id.into(), name: name_of(id), size: 0, has_zip: false, pending: None, pending_path: None };
+    for e in std::fs::read_dir(&vault).into_iter().flatten().flatten() {
+        let Some(meta) = e.metadata().ok().filter(|m| m.is_file()) else { continue };
+        let Some(id) = e.file_name().into_string().ok().and_then(|n| n.strip_suffix(".zip").filter(|i| !i.starts_with('.')).map(String::from)) else { continue };
+        let it = items.entry(id.clone()).or_insert_with(|| item(&id));
+        (it.size, it.has_zip) = (meta.len(), true);
+    }
+    for e in std::fs::read_dir(vault.join(".penapp-pending")).into_iter().flatten().flatten() {
+        let Ok(name) = e.file_name().into_string() else { continue };
+        let Some((id, kind)) = name.rsplit_once('.').filter(|(_, k)| matches!(*k, "archivar" | "restaurar")) else { continue };
+        let it = items.entry(id.into()).or_insert_with(|| item(id));
+        it.pending = Some(kind.into());
+        it.pending_path = Some(e.path().to_string_lossy().into_owned());
+    }
+    items.into_values().collect()
 }
 
 fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec<String>, branches: &BTreeMap<String, (Option<BranchView>, Option<BranchView>)>) -> Result<View, String> {
@@ -102,6 +138,7 @@ fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec
     let projects = c
         .projects
         .iter()
+        .filter(|p| !c.archived.contains(&p.id))
         .map(|p| ProjectView {
             id: p.id.clone(),
             name: p.name.clone(),
@@ -142,6 +179,7 @@ fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec
         excludes: c.excludes.clone(),
         theme: c.theme,
         projects,
+        vault: vault_items(sh),
         queue,
         notices,
     })
@@ -154,6 +192,184 @@ fn any_on_mac(sh: &Shared, project: Option<&str>) -> Option<String> {
         let st = sh.state.repos.get(&repo_key(&p.id, &r.path))?;
         (st.location == Location::Mac).then(|| r.path.clone())
     })
+}
+
+fn migration_preflight(sh: &Shared) -> Result<(), String> {
+    if sh.state.repos.values().any(|r| matches!(r.location, Location::Mac | Location::Both)) {
+        return Err("Hay repos prestados o con copias en ambos lados: resolvelos antes de migrar.".into());
+    }
+    for p in &sh.config.projects {
+        for r in &p.repos {
+            let paths = sh.config.repo_paths(&p.id, &r.path).map_err(s)?;
+            if std::fs::symlink_metadata(&paths.mac).is_ok() {
+                return Err(format!("Hay una copia en la Mac: {}.", paths.mac.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn no_vault_pending(dir: &Path, id: &str, suffixes: &[&str]) -> Result<(), String> {
+    for suffix in suffixes {
+        let path = dir.join(format!("{id}.{suffix}"));
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => return Err(format!("Hay una operación pendiente en {}: usá Reintentar en Vault.", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("No pude comprobar {}: {e}", path.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Falla si algún proceso (que no sea PENAPP) tiene archivos abiertos bajo `dir`.
+fn no_external_activity(dir: &Path) -> Result<(), String> {
+    let out = std::process::Command::new("/usr/sbin/lsof")
+        .args(["+c", "0", "-F", "pcn", "+D"])
+        .arg(dir)
+        .output().map_err(|e| format!("No pude comprobar procesos abiertos en {}: {e}", dir.display()))?;
+    if !out.stderr.is_empty() || !matches!(out.status.code(), Some(0 | 1)) {
+        return Err(format!("No pude comprobar procesos abiertos en {}: {}", dir.display(), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    if !parse_lsof(&String::from_utf8_lossy(&out.stdout), std::process::id() as i32).is_empty() {
+        return Err(format!("Cerrá los procesos que usan {} antes de continuar.", dir.display()));
+    }
+    Ok(())
+}
+
+struct VaultPaths { project: PathBuf, vault: PathBuf, archive: PathBuf }
+
+fn vault_paths(sh: &Shared, id: &str) -> Result<VaultPaths, String> {
+    check_rel(id).map_err(s)?;
+    if id == "." || id.contains('/') {
+        return Err("El identificador del proyecto no es válido para Vault.".into());
+    }
+    let project = sh.config.projects.iter().find(|p| p.id == id).ok_or("No existe el proyecto.")?;
+    let drive = sh.config.drives.iter().find(|d| d.id == project.drive_id).ok_or("No existe el pendrive.")?;
+    let root = &drive.root;
+    let volume = crate::drive::volume_of(root).ok_or("El pendrive no está en /Volumes.")?;
+    if root != &volume.join("penapp/workdir") || !is_mountpoint(&volume)? {
+        return Err("Conectá y migrá el pendrive antes de usar Vault.".into());
+    }
+    let volume_fd = std::fs::File::open(&volume).map_err(s)?;
+    crate::engine::migration::check_mount(&volume_fd, &volume).map_err(s)?;
+    let mac = sh.config.mac_root.join(&project.dir);
+    match std::fs::symlink_metadata(&mac) {
+        Ok(m) if m.is_dir() => {
+            if std::fs::read_dir(&mac).map_err(s)?.next().transpose().map_err(s)?.is_some() {
+                return Err(format!("Hay archivos del proyecto en la Mac: {}.", mac.display()));
+            }
+        }
+        Ok(_) => return Err(format!("Hay una copia del proyecto en la Mac: {}.", mac.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("No pude comprobar {}: {e}", mac.display())),
+    }
+    check_rel(&project.dir).map_err(s)?;
+    let path = root.join(&project.dir);
+    guard(&path, root).map_err(s)?;
+    let vault = volume.join("penapp/vault");
+    Ok(VaultPaths { project: path, archive: vault.join(format!("{id}.zip")), vault })
+}
+
+fn vault_common(core: &Core, sh: &Shared) -> Result<(), String> {
+    if sh.data_dir.join("migration.json").exists() { return Err("Hay una migración pendiente.".into()); }
+    if core.setup.busy() { return Err("Hay preparaciones en curso.".into()); }
+    migration_preflight(sh)
+}
+
+/// Tras un archivado confirmado: libera el árbol verificado (si falla solo avisa, el ZIP ya está),
+/// marca el proyecto como archivado y lo saca de la biblioteca.
+fn finish_archive(core: &Core, sh: &mut Shared, id: &str, verified: &Path) -> Result<(), String> {
+    if let Err(e) = crate::engine::vault::purge_verified(verified, id) {
+        core.notice(format!("Archivado, pero no pude liberar el espacio de {}: {e}. Se purga al reiniciar con el pendrive.", verified.join(id).display()));
+    }
+    sh.config.archived.insert(id.into());
+    sh.config.save(&sh.data_dir).map_err(|e| format!("Archivado, pero no pude guardar la config ({e}); se corrige al reiniciar."))?;
+    resync(core, sh)
+}
+
+fn resync(core: &Core, sh: &mut Shared) -> Result<(), String> {
+    let warnings = reconcile(&sh.config, &mut sh.state, &sh.data_dir, false);
+    sh.state.save(&sh.data_dir).map_err(s)?;
+    notify_repos(core, warnings);
+    Ok(())
+}
+
+fn archive_check(p: &Path) -> Result<(), crate::engine::EngineError> {
+    no_external_activity(p).map_err(crate::engine::EngineError::Invalid)
+}
+
+/// Mueve el proyecto completo del pendrive a un ZIP en `penapp/vault`.
+pub fn archive_vault(core: &Core, id: &str) -> Result<(), String> {
+    let _gate = core.migration_gate.lock().unwrap_or_else(|e| e.into_inner());
+    core.worker.with_idle(|sh| {
+        vault_common(core, sh)?;
+        let paths = vault_paths(sh, id)?;
+        no_external_activity(&paths.project)?;
+        let (pending, verified) = crate::engine::vault::staging_dirs(&paths.vault).map_err(s)?;
+        no_vault_pending(&pending, id, &["archivar", "restaurar"])?;
+        crate::engine::vault::archive_project_checked(
+            &paths.project, &paths.archive, &pending.join(format!("{id}.archivar")), &verified.join(id),
+            &sh.config.excludes, &archive_check,
+        ).map_err(s)?;
+        finish_archive(core, sh, id, &verified)
+    })
+}
+
+fn restore_in(core: &Core, sh: &mut Shared, id: &str) -> Result<(), String> {
+    let paths = vault_paths(sh, id)?;
+    let (pending, _) = crate::engine::vault::staging_dirs(&paths.vault).map_err(s)?;
+    no_vault_pending(&pending, id, &["archivar"])?;
+    crate::engine::vault::restore_project(&paths.archive, &paths.project, &pending.join(format!("{id}.restaurar"))).map_err(s)?;
+    if sh.config.archived.remove(id) {
+        sh.config.save(&sh.data_dir).map_err(|e| format!("Restaurado, pero no pude guardar la config ({e}); se corrige al reiniciar."))?;
+    }
+    resync(core, sh)
+}
+
+/// Restaura al workdir del pendrive y recién entonces retira el ZIP.
+pub fn restore_vault(core: &Core, id: &str) -> Result<(), String> {
+    let _gate = core.migration_gate.lock().unwrap_or_else(|e| e.into_inner());
+    core.worker.with_idle(|sh| {
+        vault_common(core, sh)?;
+        restore_in(core, sh, id)
+    })
+}
+
+/// Reanuda una operación cortada: un archivado se completa o vuelve al workdir; una restauración se retoma.
+pub fn retry_vault(core: &Core, id: &str) -> Result<(), String> {
+    let _gate = core.migration_gate.lock().unwrap_or_else(|e| e.into_inner());
+    core.worker.with_idle(|sh| {
+        vault_common(core, sh)?;
+        let paths = vault_paths(sh, id)?;
+        let (pending, verified) = crate::engine::vault::staging_dirs(&paths.vault).map_err(s)?;
+        let cut = pending.join(format!("{id}.archivar"));
+        if std::fs::symlink_metadata(&cut).is_ok() {
+            crate::engine::vault::resume_archive(&paths.project, &paths.archive, &cut, &verified.join(id), &sh.config.excludes, &archive_check).map_err(s)?;
+            if paths.archive.is_file() && std::fs::symlink_metadata(&paths.project).is_err() {
+                return finish_archive(core, sh, id, &verified);
+            }
+            return resync(core, sh);
+        }
+        if std::fs::symlink_metadata(pending.join(format!("{id}.restaurar"))).is_ok() || paths.archive.is_file() {
+            return restore_in(core, sh, id);
+        }
+        Err("No hay ninguna operación pendiente de este proyecto.".into())
+    })
+}
+
+fn is_mountpoint(path: &Path) -> Result<bool, String> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(s)?;
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: name es un C string válido y stat apunta a memoria válida.
+    if unsafe { libc::statfs(name.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: statfs inicializó stat al devolver cero.
+    let stat = unsafe { stat.assume_init() };
+    // SAFETY: f_mntonname es un array NUL-terminated provisto por statfs.
+    let mount = unsafe { std::ffi::CStr::from_ptr(stat.f_mntonname.as_ptr()) };
+    Ok(mount.to_bytes() == path.as_os_str().as_bytes())
 }
 
 /// ¿Hay un Bring/Return (no Clean) en la cola? Con `project`, solo de ese proyecto.
@@ -515,8 +731,16 @@ pub fn on_volumes_changed(core: &Core) {
     let (warns, clean, connected) = {
         let mut guard_sh = lock(&core.shared);
         let sh = &mut *guard_sh;
-        let warns = reconcile(&sh.config, &mut sh.state, &sh.data_dir, false);
-        let mut warns = warns;
+        if sh.data_dir.join("migration.json").exists() {
+            core.notice("Hay una migración pendiente: no se reconciliaron los repos.".into());
+            return;
+        }
+        let mut synced = vec![];
+        if crate::vault::sync_archived(&mut sh.config) {
+            synced.extend(sh.config.save(&sh.data_dir).err().map(|e| e.to_string()));
+        }
+        let mut warns = reconcile(&sh.config, &mut sh.state, &sh.data_dir, false);
+        warns.extend(synced);
         if let Err(e) = sh.state.save(&sh.data_dir) {
             warns.push(e.to_string());
         }
@@ -556,9 +780,19 @@ fn warp_url(dir: &Path) -> String {
 
 type Cx<'a> = TauriState<'a, Arc<Core>>;
 
-async fn blocking<T: Send + 'static>(core: Cx<'_>, f: impl FnOnce(&Core) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+async fn blocking_any<T: Send + 'static>(core: Cx<'_>, f: impl FnOnce(&Core) -> Result<T, String> + Send + 'static) -> Result<T, String> {
     let c = core.inner().clone();
     tauri::async_runtime::spawn_blocking(move || f(&c)).await.map_err(s)?
+}
+
+async fn blocking<T: Send + 'static>(core: Cx<'_>, f: impl FnOnce(&Core) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    blocking_any(core, move |c| {
+        let _gate = c.migration_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if lock(&c.shared).data_dir.join("migration.json").exists() {
+            return Err("Hay una migración pendiente; reiniciá PENAPP con el pendrive conectado.".into());
+        }
+        f(c)
+    }).await
 }
 
 fn notify_repos(c: &Core, warns: Vec<String>) {
@@ -568,10 +802,10 @@ fn notify_repos(c: &Core, warns: Vec<String>) {
 
 #[tauri::command]
 pub async fn get_view(core: Cx<'_>) -> Result<View, String> {
-    blocking(core, |c| {
+    blocking_any(core, |c| {
         let config = lock(&c.shared).config.clone();
         let mut results = Vec::new();
-        for p in &config.projects {
+        for p in config.projects.iter().filter(|p| !config.archived.contains(&p.id)) {
             for r in &p.repos {
                 if let Ok(paths) = config.repo_paths(&p.id, &r.path) {
                     let mac = crate::engine::git::branch(&paths.mac, || c.setup.shell_path()).map_err(|_| ());
@@ -584,6 +818,7 @@ pub async fn get_view(core: Cx<'_>) -> Result<View, String> {
                 }
             }
         }
+        let queue = c.worker.queue(); // antes de `shared`: `with_idle` toma la cola y después `shared`
         let mut notices = std::mem::take(&mut *c.notices.lock().unwrap_or_else(|e| e.into_inner()));
         let mut sh = lock(&c.shared);
         let before = sh.state.branches.clone();
@@ -602,16 +837,59 @@ pub async fn get_view(core: Cx<'_>) -> Result<View, String> {
                 notices.push(format!("No pude guardar las últimas ramas: {e}"));
             }
         }
-        build_view(&sh, &c.setup, c.worker.queue(), notices, &branches)
+        build_view(&sh, &c.setup, queue, notices, &branches)
     })
     .await
+}
+
+#[tauri::command]
+pub async fn migrate_drive(core: Cx<'_>) -> Result<(), String> {
+    blocking_any(core, |c| {
+        let _gate = c.migration_gate.lock().unwrap_or_else(|e| e.into_inner());
+        c.worker.with_idle(|sh| {
+            if c.setup.busy() { return Err("Hay preparaciones en curso.".into()); }
+            migration_preflight(sh)?;
+            let root = &sh.config.drives.first().ok_or("No hay disco configurado.")?.root;
+            if sh.data_dir.join("migration.json").exists() && (!root.is_dir() || root.ends_with("penapp/workdir")) {
+                crate::migration::recover(&sh.data_dir, &mut sh.config).map_err(s)?;
+            } else {
+            let volume = crate::drive::volume_of(root).ok_or("La carpeta anterior no está dentro de /Volumes.")?;
+            if crate::drive::drive_status(root) != DriveStatus::Connected || !is_mountpoint(&volume)? {
+                return Err("Conectá el pendrive antes de migrar.".into());
+            }
+            crate::migration::migrate(&sh.data_dir, &mut sh.config, &volume).map_err(s)?;
+            }
+            let warnings = reconcile(&sh.config, &mut sh.state, &sh.data_dir, false);
+            sh.state.save(&sh.data_dir).map_err(s)?;
+            notify_repos(c, warnings);
+            Ok(())
+        })?;
+        c.sink.emit(Event::DriveChanged);
+        Ok(())
+    }).await
+}
+
+#[tauri::command]
+pub async fn archive_project(core: Cx<'_>, id: String) -> Result<(), String> {
+    blocking_any(core, move |c| archive_vault(c, &id)).await
+}
+
+#[tauri::command]
+pub async fn retry_vault_op(core: Cx<'_>, id: String) -> Result<(), String> {
+    blocking_any(core, move |c| retry_vault(c, &id)).await
+}
+
+#[tauri::command]
+pub async fn restore_project(core: Cx<'_>, id: String) -> Result<(), String> {
+    blocking_any(core, move |c| restore_vault(c, &id)).await
 }
 
 #[tauri::command]
 pub async fn save_settings(core: Cx<'_>, mac_root: String, drive_name: String, drive_root: String, excludes: Excludes) -> Result<(), String> {
     blocking(core, move |c| {
         let _gate = c.admission.lock().unwrap_or_else(|e| e.into_inner());
-        let w = do_save_settings(&mut lock(&c.shared), &c.worker.queue(), mac_root, drive_name, drive_root, excludes)?;
+        let queue = c.worker.queue();
+        let w = do_save_settings(&mut lock(&c.shared), &queue, mac_root, drive_name, drive_root, excludes)?;
         notify_repos(c, w);
         c.sink.emit(Event::DriveChanged);
         Ok(())
@@ -646,7 +924,8 @@ pub async fn set_theme(core: Cx<'_>, window: tauri::Window, theme: Theme) -> Res
 pub async fn save_project(core: Cx<'_>, id: Option<String>, name: String, dir: String, logo_src: Option<String>) -> Result<String, String> {
     blocking(core, move |c| {
         let _gate = c.admission.lock().unwrap_or_else(|e| e.into_inner());
-        let id = do_save_project(&mut lock(&c.shared), &c.worker.queue(), id, name, dir, logo_src)?;
+        let queue = c.worker.queue();
+        let id = do_save_project(&mut lock(&c.shared), &queue, id, name, dir, logo_src)?;
         notify_repos(c, vec![]);
         Ok(id)
     })
@@ -657,7 +936,8 @@ pub async fn save_project(core: Cx<'_>, id: Option<String>, name: String, dir: S
 pub async fn remove_project(core: Cx<'_>, id: String) -> Result<(), String> {
     blocking(core, move |c| {
         let _gate = c.admission.lock().unwrap_or_else(|e| e.into_inner());
-        let w = do_remove_project(&mut lock(&c.shared), &c.worker.queue(), &id)?;
+        let queue = c.worker.queue();
+        let w = do_remove_project(&mut lock(&c.shared), &queue, &id)?;
         notify_repos(c, w);
         Ok(())
     })
@@ -677,7 +957,8 @@ pub async fn scan_project(core: Cx<'_>, id: String) -> Result<Vec<ScanItem>, Str
 pub async fn set_repos(core: Cx<'_>, id: String, repos: Vec<Repo>) -> Result<(), String> {
     blocking(core, move |c| {
         let _gate = c.admission.lock().unwrap_or_else(|e| e.into_inner());
-        let w = do_set_repos(&mut lock(&c.shared), &c.worker.queue(), &id, repos)?;
+        let queue = c.worker.queue();
+        let w = do_set_repos(&mut lock(&c.shared), &queue, &id, repos)?;
         notify_repos(c, w);
         Ok(())
     })
@@ -1081,6 +1362,31 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     #[test]
+    fn migration_refuses_both_or_lent_state() {
+        let t = tempfile::tempdir().unwrap();
+        let mut sh = Shared { data_dir: t.path().to_path_buf(), config: Config::default(), state: State::default() };
+        sh.state.repos.insert("p/r".into(), RepoState { location: Location::Both, pending_clean: vec![] });
+        assert!(migration_preflight(&sh).is_err());
+        sh.state.repos.get_mut("p/r").unwrap().location = Location::Mac;
+        assert!(migration_preflight(&sh).is_err());
+    }
+
+    #[test]
+    fn ordinary_directory_is_not_a_mounted_volume() {
+        let t = tempfile::tempdir().unwrap();
+        assert!(!is_mountpoint(&t.path().canonicalize().unwrap()).unwrap());
+    }
+
+    #[test]
+    fn vault_preflight_refuses_previous_pending_operation() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir(t.path().join("p.archivar")).unwrap();
+        assert!(no_vault_pending(t.path(), "p", &["archivar"]).is_err());
+        assert!(no_vault_pending(t.path(), "p", &["restaurar"]).is_ok());
+        assert!(no_vault_pending(t.path(), "otro", &["archivar"]).is_ok());
+    }
+
+    #[test]
     fn warp_url_encodes_the_path() {
         assert_eq!(warp_url(Path::new("/Volumes/Mi Disco/año")), "warp://action/new_tab?path=/Volumes/Mi%20Disco/a%C3%B1o");
     }
@@ -1094,7 +1400,7 @@ mod tests {
             mac_root: mac.clone(),
             drives: vec![Drive { id: "main".into(), name: "D".into(), root: drive.clone() }],
             excludes: Default::default(),
-            theme: Default::default(),
+            theme: Default::default(), archived: Default::default(),
             projects: vec![Project { id: "p".into(), name: "P".into(), logo: None, drive_id: "main".into(), dir: "P".into(),
                 repos: vec![Repo { path: "r".into(), name: None, steps: vec![], steps_in_worktrees: false }] }],
         };

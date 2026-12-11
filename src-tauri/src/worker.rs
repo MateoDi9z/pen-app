@@ -133,6 +133,15 @@ impl Worker {
         self.0.lock_q().list()
     }
 
+    pub fn with_idle<T>(&self, f: impl FnOnce(&mut Shared) -> Result<T, String>) -> Result<T, String> {
+        let q = self.0.lock_q();
+        if !q.list().is_empty() {
+            return Err("Hay traslados o limpiezas en curso.".into());
+        }
+        let mut shared = self.0.lock_shared();
+        f(&mut shared)
+    }
+
     pub fn wait_idle(&self) {
         let mut q = self.0.lock_q();
         while q.current.is_some() || !q.normal.is_empty() || !q.low.is_empty() {
@@ -452,7 +461,7 @@ mod tests {
         let config = Config {
             mac_root: mac.clone(),
             drives: vec![Drive { id: "main".into(), name: "Pendrive".into(), root: drive.clone() }],
-            excludes: Default::default(), theme: Default::default(),
+            excludes: Default::default(), theme: Default::default(), archived: Default::default(),
             projects: vec![Project {
                 id: "p".into(),
                 name: "P".into(),
