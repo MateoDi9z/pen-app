@@ -50,7 +50,7 @@ impl Core {
 
 // ---------- vistas ----------
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct DriveView {
     pub id: String,
     pub name: String,
@@ -77,6 +77,7 @@ pub struct RepoView {
 #[derive(Serialize)]
 pub struct ProjectView {
     pub id: String,
+    pub drive_id: String,
     pub name: String,
     pub logo: Option<String>,
     pub dir: String,
@@ -90,6 +91,7 @@ pub struct View {
     pub mac_root: String,
     pub mac_free: u64,
     pub drive: DriveView,
+    pub drives: Vec<DriveView>,
     pub excludes: Excludes,
     pub theme: Theme,
     pub projects: Vec<ProjectView>,
@@ -145,8 +147,17 @@ fn vault_items(sh: &Shared) -> Vec<VaultItem> {
 
 fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec<String>, branches: &BTreeMap<String, (Option<BranchView>, Option<BranchView>)>) -> Result<View, String> {
     let c = &sh.config;
-    let d = c.drives.first().ok_or("No hay ningún disco configurado.")?;
-    let status = drive_status(&d.root);
+    let drives: Vec<_> = c.drives.iter().map(|d| {
+        let status = drive_status(&d.root);
+        DriveView {
+            id: d.id.clone(),
+            name: d.name.clone(),
+            root: d.root.to_string_lossy().into_owned(),
+            status,
+            free: (status == DriveStatus::Connected).then(|| free_bytes(&d.root).ok()).flatten(),
+        }
+    }).collect();
+    let drive = drives.first().ok_or("No hay ningún disco configurado.")?.clone();
     let mac_free = free_bytes(&c.mac_root).or_else(|_| free_bytes(Path::new("/"))).unwrap_or(0);
     let projects = c
         .projects
@@ -154,6 +165,7 @@ fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec
         .filter(|p| !c.archived.contains(&p.id))
         .map(|p| ProjectView {
             id: p.id.clone(),
+            drive_id: p.drive_id.clone(),
             name: p.name.clone(),
             logo: p.logo.as_ref().map(|l| sh.data_dir.join("logos").join(l).to_string_lossy().into_owned()),
             dir: p.dir.clone(),
@@ -188,13 +200,8 @@ fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec
         first_run: !sh.data_dir.join("config.json").exists(),
         mac_root: c.mac_root.to_string_lossy().into_owned(),
         mac_free,
-        drive: DriveView {
-            id: d.id.clone(),
-            name: d.name.clone(),
-            root: d.root.to_string_lossy().into_owned(),
-            status,
-            free: (status == DriveStatus::Connected).then(|| free_bytes(&d.root).ok()).flatten(),
-        },
+        drive,
+        drives,
         excludes: c.excludes.clone(),
         theme: c.theme,
         projects,
@@ -205,6 +212,28 @@ fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec
 }
 
 // ---------- lógica pura ----------
+
+fn do_reorder_projects(sh: &mut Shared, ids: &[String]) -> Result<(), String> {
+    const STALE: &str = "La lista de proyectos cambió o no es válida. Volvé a abrirla para ordenar.";
+    let mut active: BTreeMap<_, _> = sh.config.projects.iter()
+        .filter(|p| !sh.config.archived.contains(&p.id))
+        .map(|p| (&p.id, p))
+        .collect();
+    let mut cfg = sh.config.clone();
+    let mut ids = ids.iter();
+    for slot in cfg.projects.iter_mut().filter(|p| !cfg.archived.contains(&p.id)) {
+        let id = ids.next().ok_or(STALE)?;
+        slot.clone_from(active.remove(id).ok_or(STALE)?);
+    }
+    if ids.next().is_some() {
+        return Err(STALE.into());
+    }
+    if cfg.projects != sh.config.projects {
+        cfg.save(&sh.data_dir).map_err(s)?;
+        sh.config = cfg;
+    }
+    Ok(())
+}
 
 fn any_on_mac(sh: &Shared, project: Option<&str>) -> Option<String> {
     sh.config.projects.iter().filter(|p| project.is_none_or(|id| p.id == id)).flat_map(|p| p.repos.iter().map(move |r| (p, r))).find_map(|(p, r)| {
@@ -979,6 +1008,16 @@ pub async fn save_project(core: Cx<'_>, id: Option<String>, name: String, dir: S
 }
 
 #[tauri::command]
+pub async fn reorder_projects(core: Cx<'_>, ids: Vec<String>) -> Result<(), String> {
+    blocking(core, move |c| {
+        do_reorder_projects(&mut lock(&c.shared), &ids)?;
+        notify_repos(c, vec![]);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn remove_project(core: Cx<'_>, id: String) -> Result<(), String> {
     blocking(core, move |c| {
         let _gate = c.admission.lock().unwrap_or_else(|e| e.into_inner());
@@ -1499,6 +1538,26 @@ mod tests {
     }
 
     #[test]
+    fn view_identifies_the_projects_drive_even_when_disconnected() {
+        let f = fx(Some(Location::Mac));
+        let mut sh = f.m.lock().unwrap();
+        let offline = f.drive.with_file_name("desconectado");
+        sh.config.drives.push(Drive { id: "otro".into(), name: "Otro".into(), root: offline.clone() });
+        sh.config.projects[0].drive_id = "otro".into();
+        let setup = SetupQueue::start(None, sh.data_dir.join("logs"), Arc::new(crate::events::testing::FakeSink::default()));
+        let view = build_view(&sh, &setup, vec![], vec![], &BTreeMap::new()).unwrap();
+        let json = serde_json::to_value(view).unwrap();
+        assert_eq!(json["drive"]["id"], "main");
+        assert_eq!(json["drives"][0], json["drive"]);
+        assert_eq!(json["drive"]["status"], "connected");
+        assert_eq!(json["drives"][1], serde_json::json!({
+            "id": "otro", "name": "Otro", "root": offline, "status": "disconnected", "free": null
+        }));
+        assert_eq!(json["projects"][0]["drive_id"], "otro");
+        assert_eq!(json["projects"][0]["repos"][0]["location"], "mac");
+    }
+
+    #[test]
     fn changing_repo_directory_forgets_old_branches() {
         let f = fx(None);
         let mut sh = f.m.lock().unwrap();
@@ -1507,6 +1566,55 @@ mod tests {
         cfg.projects[0].dir = "otra".into();
         commit(&mut sh, cfg).unwrap();
         assert!(sh.state.branch_view("p/r", true, Err(())).is_none());
+    }
+
+    fn projects_to_reorder(sh: &mut Shared) {
+        for id in ["archivado", "nuevo"] {
+            sh.config.projects.push(Project {
+                id: id.into(), name: id.into(), dir: id.into(), drive_id: "main".into(), logo: None, repos: vec![],
+            });
+        }
+        sh.config.archived.insert("archivado".into());
+        sh.config.archived.insert("p/r".into()); // archivar un repo no archiva su proyecto
+        sh.config.save(&sh.data_dir).unwrap();
+    }
+
+    #[test]
+    fn reorder_projects_persists_active_order_and_preserves_archived_slots() {
+        let f = fx(None);
+        let mut sh = f.m.lock().unwrap();
+        projects_to_reorder(&mut sh);
+        let mut expected = sh.config.clone();
+        expected.projects.swap(0, 2);
+        do_reorder_projects(&mut sh, &["nuevo".into(), "p".into()]).unwrap();
+        assert_eq!(sh.config, expected);
+        assert_eq!(Config::load(&sh.data_dir).unwrap(), expected);
+    }
+
+    #[test]
+    fn reorder_projects_rejects_stale_or_invalid_lists_without_saving() {
+        let f = fx(None);
+        let mut sh = f.m.lock().unwrap();
+        projects_to_reorder(&mut sh);
+        let before = sh.config.clone();
+        for ids in [vec!["nuevo"], vec!["nuevo", "nuevo"], vec!["nuevo", "otro"],
+                    vec!["nuevo", "archivado"], vec!["nuevo", "p", "otro"]] {
+            let ids: Vec<_> = ids.into_iter().map(String::from).collect();
+            assert!(do_reorder_projects(&mut sh, &ids).is_err(), "{ids:?}");
+            assert_eq!(sh.config, before);
+            assert_eq!(Config::load(&sh.data_dir).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn reorder_projects_keeps_memory_when_saving_fails() {
+        let f = fx(None);
+        let mut sh = f.m.lock().unwrap();
+        projects_to_reorder(&mut sh);
+        let before = sh.config.clone();
+        sh.data_dir = sh.data_dir.join("config.json"); // un archivo no puede contener la config
+        assert!(do_reorder_projects(&mut sh, &["nuevo".into(), "p".into()]).is_err());
+        assert_eq!(sh.config, before);
     }
 
     #[test] fn unique_id_appends_suffix() {

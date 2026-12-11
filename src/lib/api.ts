@@ -49,6 +49,7 @@ export type RepoView = {
 export type Worktree = { path: string; branch: string | null; missing: boolean }
 export type ProjectView = {
   id: string
+  drive_id: string
   name: string
   logo: string | null
   dir: string
@@ -63,11 +64,13 @@ export type VaultItem = {
   pending: 'archivar' | 'restaurar' | null
   pending_path: string | null
 }
+export type DriveView = { id: string; name: string; root: string; status: DriveStatus; free: number | null }
 export type View = {
   first_run: boolean
   mac_root: string
   mac_free: number
-  drive: { id: string; name: string; root: string; status: DriveStatus; free: number | null }
+  drive: DriveView
+  drives: DriveView[]
   excludes: Excludes
   theme: Theme
   projects: ProjectView[]
@@ -88,6 +91,7 @@ export type Event =
   | { type: 'drive_changed' }
 
 export const getView = () => invoke<View>('get_view')
+export const reorderProjects = (ids: string[]) => invoke<void>('reorder_projects', { ids })
 export const saveSettings = (macRoot: string, driveName: string, driveRoot: string, excludes: Excludes) =>
   invoke<void>('save_settings', { macRoot, driveName, driveRoot, excludes })
 export const migrateDrive = () => invoke<void>('migrate_drive')

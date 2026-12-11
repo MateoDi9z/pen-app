@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte'
   import * as api from '../api'
-  import { keyOf, projectName, store } from '../store.svelte'
+  import { keyOf, store } from '../store.svelte'
 
   const repos = $derived.by(() => {
     const m = new Map<string, string>()
@@ -13,6 +13,7 @@
     return [...m]
   })
   let full = $state<string | null>(null)
+  let repoSelect: HTMLSelectElement | undefined = $state()
   let area: HTMLElement | undefined = $state()
   let pinned = true
 
@@ -27,10 +28,13 @@
     const d = store.dialog
     if (d?.kind === 'log') {
       store.logs.key = keyOf({ project: d.project, repo: d.repo })
+      repoSelect?.focus()
       store.logs.open = true
       store.dialog = null
     }
   })
+
+  $effect(() => { repoSelect?.focus() })
 
   const text = $derived(full ?? (store.logs.key ? (store.setupLines[store.logs.key] ?? []).join('\n') : ''))
 
@@ -56,17 +60,18 @@
 </script>
 
 {#if store.logs.open}
-  <div class="panel">
+  <section class="panel" id="panel-logs" aria-label="Logs de preparación">
     <div class="row">
-      <select bind:value={store.logs.key}>
+      <select aria-label="Repo del log" bind:this={repoSelect} bind:value={store.logs.key}>
         <option value={null}>Elegí un repo…</option>
         {#each repos as [k, label] (k)}<option value={k}>{label}</option>{/each}
       </select>
       <button onclick={loadFull} disabled={!store.logs.key}>Ver log completo</button>
       {#if full !== null}<button class="link" onclick={() => (full = null)}>Ver en vivo</button>{/if}
     </div>
-    <pre bind:this={area} {onscroll}>{text || (store.logs.key ? 'Sin líneas todavía.' : '')}</pre>
-  </div>
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex (el log se desplaza con el teclado) -->
+    <pre tabindex="0" role="region" aria-label="Contenido del log" bind:this={area} {onscroll}>{text || (store.logs.key ? 'Sin líneas todavía.' : '')}</pre>
+  </section>
 {/if}
 
 <style>
