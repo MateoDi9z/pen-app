@@ -1518,9 +1518,10 @@ mod tests {
         assert_eq!(json["drive"]["id"], "main");
         assert_eq!(json["drives"][0], json["drive"]);
         assert_eq!(json["drive"]["status"], "connected");
-        assert_eq!(json["drives"][1], serde_json::json!({
-            "id": "otro", "name": "Otro", "root": offline, "status": "disconnected", "free": null
-        }));
+        let other = &json["drives"][1];
+        assert_eq!((&other["id"], &other["name"], &other["root"], &other["free"]), (&"otro".into(), &"Otro".into(), &serde_json::json!(offline), &serde_json::Value::Null));
+        // `folder_missing` si el disco del sistema figura como extraíble (en CI de Windows, sí).
+        assert!(other["status"] == "disconnected" || other["status"] == "folder_missing", "{other}");
         assert_eq!(json["projects"][0]["drive_id"], "otro");
         assert_eq!(json["projects"][0]["repos"][0]["location"], "mac");
     }

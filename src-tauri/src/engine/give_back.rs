@@ -714,7 +714,9 @@ mod tests {
         let rescued: Vec<_> = fs::read_dir(e.paths.mac_root.join(".penapp/rescate")).unwrap().map(|x| x.unwrap().path()).collect();
         assert_eq!(rescued.len(), 1);
         assert_eq!(fs::read_to_string(rescued[0].join("target/debug/out")).unwrap(), "recreado");
-        assert!(d.iter().any(|x| x.contains(&rescued[0].display().to_string())), "{d:?}");
+        // por nombre: en Windows `join(".penapp/rescate")` mezcla separadores con los del mensaje
+        let name = rescued[0].file_name().unwrap().to_str().unwrap();
+        assert!(d.iter().any(|x| x.contains(name)), "{d:?}");
     }
 
     /// Repo con `target/keep.txt` versionado (viaja aunque `target` esté en la lista), ya traído.

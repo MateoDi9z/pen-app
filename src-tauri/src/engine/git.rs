@@ -411,10 +411,11 @@ mod tests {
         write(&inside, "sin-commitear", "x");
         let list = worktrees(&repo).unwrap();
         assert_eq!(worktree_count(&repo), 3);
-        assert_eq!(list.iter().map(|w| (w.path.as_str(), w.branch.as_deref(), w.missing)).collect::<Vec<_>>(), vec![
-            (gone.to_str().unwrap(), Some("borrado"), true),
-            (inside.to_str().unwrap(), Some("wt"), false),
-            (outside.to_str().unwrap(), Some("fuera"), false),
+        // como rutas: Git en Windows las devuelve con `/`
+        assert_eq!(list.iter().map(|w| (Path::new(&w.path), w.branch.as_deref(), w.missing)).collect::<Vec<_>>(), vec![
+            (gone.as_path(), Some("borrado"), true),
+            (inside.as_path(), Some("wt"), false),
+            (outside.as_path(), Some("fuera"), false),
         ]);
         let drive = root.join("drive");
         assert!(remove_worktree(&repo, &drive, outside.to_str().unwrap()).is_err());
