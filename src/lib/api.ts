@@ -44,7 +44,9 @@ export type RepoView = {
   pending_clean: boolean
   branch_mac: BranchView | null
   branch_drive: BranchView | null
+  worktrees: number
 }
+export type Worktree = { path: string; branch: string | null; missing: boolean }
 export type ProjectView = {
   id: string
   name: string
@@ -116,6 +118,10 @@ export const driveHolders = () => invoke<Holder[]>('drive_holders')
 export const forceEject = (pids: number[]) => invoke<void>('force_eject', { pids })
 export const reposSize = (project: string, repos: string[], mac: boolean) =>
   invoke<number>('repos_size', { project, repos, mac })
+export const listWorktrees = (project: string, repo: string, mac: boolean) =>
+  invoke<Worktree[]>('list_worktrees', { project, repo, mac })
+export const removeWorktree = (project: string, repo: string, mac: boolean, path: string) =>
+  invoke<void>('remove_worktree', { project, repo, mac, path })
 export const openIn = (project: string, repo: string, mac: boolean, finder: boolean) =>
   invoke<void>('open_in', { project, repo, mac, finder })
 

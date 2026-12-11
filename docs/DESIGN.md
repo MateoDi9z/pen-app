@@ -336,6 +336,12 @@ archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de
   Nunca se sugiere `git worktree repair`: en una copia re-enlaza también los worktrees de afuera.
 - No se cambia la config de git del usuario (nada de `worktree.useRelativePaths`).
 - Worktrees que viven fuera del repo no se gestionan (se avisa si `git worktree list` los muestra).
+- Cada repo muestra cuántos worktrees tiene registrados (`.git/worktrees`, sin correr git) en el
+  lado donde está. Desde ahí se listan (`git worktree list`) y se borran con
+  `git worktree remove --force`, previa confirmación. Si la carpeta ya no existe se borra solo el
+  registro; si existe, tiene que estar dentro de la raíz de ese lado (guarda del motor).
+- Al migrar la biblioteca, un worktree borrado a mano (registro sin carpeta) se ignora, y una
+  carpeta cuyo registro se borró se mueve como una carpeta más: no frenan la migración.
 
 ## 14. Detección del pendrive
 

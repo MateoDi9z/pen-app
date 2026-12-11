@@ -11,6 +11,7 @@
   import ConflictDialog from './lib/components/ConflictDialog.svelte'
   import BothDialog from './lib/components/BothDialog.svelte'
   import VaultDialog from './lib/components/VaultDialog.svelte'
+  import WorktreesDialog from './lib/components/WorktreesDialog.svelte'
 
   onMount(() => {
     start()
@@ -53,6 +54,8 @@
       <VaultDialog />
     {:else if store.dialog?.kind === 'both'}
       <BothDialog project={store.dialog.project} repo={store.dialog.repo} />
+    {:else if store.dialog?.kind === 'worktrees'}
+      <WorktreesDialog project={store.dialog.project} repo={store.dialog.repo} mac={store.dialog.mac} />
     {/if}
   {/if}
 </div>

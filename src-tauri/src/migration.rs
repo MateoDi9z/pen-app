@@ -57,11 +57,15 @@ fn scan_repos(root: &Path) -> Result<Vec<RepoWorktrees>> {
             let link = text.lines().find_map(|l| l.strip_prefix("gitdir:")).ok_or_else(|| EngineError::Invalid(format!("Enlace Git inválido: {}", git.display())))?.trim();
             let link = Path::new(link);
             let resolved = if link.is_absolute() { link.to_path_buf() } else { dir.join(link) };
-            let real = resolved.canonicalize().at(&resolved)?;
-            if !real.starts_with(root) {
+            let real = match resolved.canonicalize() {
+                // Registro del worktree borrado: el enlace ya está roto, se mueve como una carpeta más.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                r => Some(r.at(&resolved)?),
+            };
+            if real.as_ref().is_some_and(|r| !r.starts_with(root)) {
                 return Err(EngineError::Invalid(format!("El enlace Git {} apunta fuera del árbol.", git.display())));
             }
-            if link.is_absolute() && !repos.iter().any(|repo| repo.worktrees.iter().any(|wt| engine::paths::join_rel(root, &repo.path).join(wt) == dir)) {
+            if link.is_absolute() && real.is_some() && !repos.iter().any(|repo| repo.worktrees.iter().any(|wt| engine::paths::join_rel(root, &repo.path).join(wt) == dir)) {
                 return Err(EngineError::Invalid(format!("El enlace absoluto {} no es un worktree interno reconocido.", git.display())));
             }
         }
@@ -326,6 +330,26 @@ mod tests {
         migrate(&data, &mut cfg, &volume).unwrap();
         assert_eq!(cfg.drives[0].root, volume.join("penapp/workdir"));
         assert!(!data.join(INTENT).exists());
+    }
+
+    #[test]
+    fn migrates_worktree_folder_whose_registry_was_deleted() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let data = root.join("data");
+        let volume = root.join("volume");
+        let old = volume.join("old");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&old).unwrap();
+        let repo = old.join("repo");
+        crate::engine::testutil::repo_with_worktree(&repo);
+        crate::engine::testutil::git(&repo, &["worktree", "add", "-q", old.join("repo-e2e").to_str().unwrap(), "-b", "e2e"]);
+        fs::remove_dir_all(repo.join(".git/worktrees")).unwrap();
+        let mut cfg = Config::default();
+        cfg.drives[0].root = old;
+        migrate(&data, &mut cfg, &volume).unwrap();
+        assert!(volume.join("penapp/workdir/repo-e2e/.git").is_file());
+        assert!(volume.join("penapp/workdir/repo/.worktrees/wt/.git").is_file());
     }
 
     #[test]

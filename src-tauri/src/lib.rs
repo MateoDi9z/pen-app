@@ -115,6 +115,8 @@ pub fn run() {
             commands::cancel_setup,
             commands::read_log,
             commands::open_in,
+            commands::list_worktrees,
+            commands::remove_worktree,
             commands::clone_repo,
             commands::open_root,
             commands::repos_size,

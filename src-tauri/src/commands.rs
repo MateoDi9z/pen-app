@@ -70,6 +70,8 @@ pub struct RepoView {
     pub pending_clean: bool,
     pub branch_mac: Option<BranchView>,
     pub branch_drive: Option<BranchView>,
+    /// Worktrees registrados en la copia donde está el repo (Mac o pendrive).
+    pub worktrees: usize,
 }
 
 #[derive(Serialize)]
@@ -160,6 +162,11 @@ fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec
                         pending_clean: st.is_some_and(|x| !x.pending_clean.is_empty()),
                         branch_mac: branches.get(&key).and_then(|b| b.0.clone()),
                         branch_drive: branches.get(&key).and_then(|b| b.1.clone()),
+                        worktrees: match (st.map(|x| x.location), sh.config.repo_paths(&p.id, &r.path)) {
+                            (Some(Location::Mac), Ok(paths)) => crate::engine::git::worktree_count(&paths.mac),
+                            (Some(Location::Drive), Ok(paths)) => crate::engine::git::worktree_count(&paths.drive),
+                            _ => 0,
+                        },
                     }
                 })
                 .collect(),
@@ -1083,6 +1090,30 @@ pub async fn open_in(core: Cx<'_>, project: String, repo: String, mac: bool, fin
             (false, true) => Err("No pude abrir Finder.".into()),
             (false, false) => Err("No pude abrir Warp. ¿Está instalado?".into()),
         }
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_worktrees(core: Cx<'_>, project: String, repo: String, mac: bool) -> Result<Vec<crate::engine::git::Worktree>, String> {
+    blocking(core, move |c| {
+        let p = paths_of(&lock(&c.shared), &project, &repo)?;
+        crate::engine::git::worktrees(if mac { &p.mac } else { &p.drive }).map_err(s)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn remove_worktree(core: Cx<'_>, project: String, repo: String, mac: bool, path: String) -> Result<(), String> {
+    blocking(core, move |c| {
+        if c.setup.busy() { return Err("Hay preparaciones en curso.".into()); }
+        c.worker.with_idle(|sh| {
+            let p = paths_of(sh, &project, &repo)?;
+            let (dir, root) = if mac { (p.mac, p.mac_root) } else { (p.drive, p.drive_root) };
+            crate::engine::git::remove_worktree(&dir, &root, &path).map_err(s)
+        })?;
+        c.sink.emit(Event::ReposChanged);
+        Ok(())
     })
     .await
 }

@@ -83,6 +83,48 @@ pub fn linked_worktrees(repo: &Path, snap: &Snapshot) -> Result<Vec<String>> {
     Ok(out)
 }
 
+#[derive(Debug, serde::Serialize)]
+pub struct Worktree {
+    pub path: String,
+    pub branch: Option<String>,
+    /// La carpeta ya no existe: solo queda el registro en `.git/worktrees`.
+    pub missing: bool,
+}
+
+/// Cuántos worktrees tiene registrados `repo` (sin correr git: para la vista).
+pub fn worktree_count(repo: &Path) -> usize {
+    fs::read_dir(repo.join(".git/worktrees")).map_or(0, |d| d.count())
+}
+
+/// Worktrees registrados de `repo`, sin el principal.
+pub fn worktrees(repo: &Path) -> Result<Vec<Worktree>> {
+    let out = Command::new("git").arg("-C").arg(repo).args(["worktree", "list", "--porcelain", "-z"]).output().at(repo)?;
+    if !out.status.success() {
+        return Err(git_failed(&out));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text.split("\0\0").skip(1).filter_map(|rec| {
+        let path = rec.split('\0').find_map(|f| f.strip_prefix("worktree "))?;
+        let branch = rec.split('\0').find_map(|f| f.strip_prefix("branch ")).map(|b| b.trim_start_matches("refs/heads/").to_string());
+        Some(Worktree { missing: fs::symlink_metadata(path).is_err(), path: path.to_string(), branch })
+    }).collect())
+}
+
+/// Borra el worktree `path` de `repo`, con sus cambios sin commitear. Si la carpeta existe tiene
+/// que estar dentro de `root`; si ya no existe, solo se borra el registro.
+pub fn remove_worktree(repo: &Path, root: &Path, path: &str) -> Result<()> {
+    let wt = worktrees(repo)?.into_iter().find(|w| w.path == path)
+        .ok_or_else(|| EngineError::Invalid(format!("{path} no es un worktree de {}.", repo.display())))?;
+    if !wt.missing {
+        guard(Path::new(path), root)?;
+    }
+    let out = Command::new("git").arg("-C").arg(repo).args(["worktree", "remove", "--force", path]).output().at(repo)?;
+    if !out.status.success() {
+        return Err(git_failed(&out));
+    }
+    Ok(())
+}
+
 fn git_failed(out: &std::process::Output) -> EngineError {
     EngineError::Git(String::from_utf8_lossy(&out.stderr).trim().to_string())
 }
@@ -320,5 +362,35 @@ mod tests {
         repo_with_worktree(&repo);
         git(&repo, &["worktree", "add", "-q", root.join("fuera").to_str().unwrap(), "-b", "ext"]);
         assert_eq!(outside_worktrees(&repo).unwrap(), vec![root.join("fuera")]);
+    }
+
+    #[test]
+    fn lists_and_removes_worktrees_only_inside_root() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let repo = root.join("drive/repo");
+        repo_with_worktree(&repo);
+        let gone = root.join("drive/borrado");
+        let outside = root.join("fuera");
+        git(&repo, &["worktree", "add", "-q", gone.to_str().unwrap(), "-b", "borrado"]);
+        git(&repo, &["worktree", "add", "-q", outside.to_str().unwrap(), "-b", "fuera"]);
+        fs::remove_dir_all(&gone).unwrap();
+        let inside = repo.join(".worktrees/wt");
+        write(&inside, "sin-commitear", "x");
+        let list = worktrees(&repo).unwrap();
+        assert_eq!(worktree_count(&repo), 3);
+        assert_eq!(list.iter().map(|w| (w.path.as_str(), w.branch.as_deref(), w.missing)).collect::<Vec<_>>(), vec![
+            (gone.to_str().unwrap(), Some("borrado"), true),
+            (inside.to_str().unwrap(), Some("wt"), false),
+            (outside.to_str().unwrap(), Some("fuera"), false),
+        ]);
+        let drive = root.join("drive");
+        assert!(remove_worktree(&repo, &drive, outside.to_str().unwrap()).is_err());
+        assert!(outside.join(".git").is_file());
+        assert!(remove_worktree(&repo, &drive, "/no/es/worktree").is_err());
+        remove_worktree(&repo, &drive, gone.to_str().unwrap()).unwrap();
+        remove_worktree(&repo, &drive, inside.to_str().unwrap()).unwrap();
+        assert!(!inside.exists());
+        assert_eq!(worktree_count(&repo), 1);
     }
 }

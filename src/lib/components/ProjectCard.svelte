@@ -137,6 +137,11 @@
         {#if branch}
           <span class="pill branch" title="{branch.last_known ? 'Última rama conocida' : 'Rama'}: {branch.name}" aria-label="{branch.last_known ? 'Última rama conocida' : 'Rama'}: {branch.name}">{branch.last_known ? 'últ. ' : ''}{branch.name}</span>
         {/if}
+        {#if fits(r) && r.worktrees}
+          <button class="pill wts" title="Ver y borrar los worktrees" onclick={() => (store.dialog = { kind: 'worktrees', project: project.id, repo: r.path, mac: side === 'mac' })}>
+            {r.worktrees} {r.worktrees === 1 ? 'worktree' : 'worktrees'}
+          </button>
+        {/if}
         {#if fits(r) || r.location === 'both'}
           <button
             class="link term"
@@ -211,6 +216,7 @@
   @keyframes spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
   .pill { flex: none; padding: 0 8px; border-radius: 999px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .wts { border: 1px solid var(--border); background: var(--surface); }
   .branch { flex: 0 1 auto; min-width: 0; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: var(--surface); border: 1px solid var(--border); }
   img, .logo { width: 24px; height: 24px; border-radius: 6px; flex: none; object-fit: contain; }
   .logo { display: grid; place-items: center; color: #fff; font-size: 11px; font-weight: 600; }

@@ -10,6 +10,7 @@ export type Dialog =
   | { kind: 'settings'; welcome?: boolean }
   | { kind: 'vault' }
   | { kind: 'log'; project: string; repo: string }
+  | { kind: 'worktrees'; project: string; repo: string; mac: boolean }
 
 export const keyOf = (k: RepoKey) => `${k.project}/${k.repo}`
 
