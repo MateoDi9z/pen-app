@@ -99,7 +99,8 @@ compilar y probar localmente.
 ## Publicación y actualizaciones
 
 La CI define seis trabajos nativos; cada uno comprueba la arquitectura de Rust antes
-de ejecutar pruebas y empaquetar. El workflow **Release** requiere las seis variantes.
+de ejecutar pruebas. En los PR solo corren checks y tests; el empaquetado se valida en cada
+push a `master` y en cada release. El workflow **Release** requiere las seis variantes.
 Las reúne, verifica que cada paquete tenga su firma y arma `latest.json` con URL de la
 versión exacta. Solo entonces publica el borrador. `PENAPP-aarch64.app.tar.gz` conserva
 su nombre para clientes macOS anteriores al port.

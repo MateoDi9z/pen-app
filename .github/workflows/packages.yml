@@ -58,8 +58,9 @@ jobs:
       - name: Prueba de integridad del manifiesto
         if: matrix.runner == 'ubuntu-24.04'
         run: python3 -B -m unittest discover -s scripts
+      # En los PR solo checks y tests; el paquete se valida en master y en cada release.
       - name: Empaquetar para validar el instalador
-        if: inputs.version == ''
+        if: inputs.version == '' && github.event_name == 'push'
         run: bun tauri build --bundles "$BUNDLE"
       - name: Empaquetar y firmar la actualización
         if: inputs.version != ''
