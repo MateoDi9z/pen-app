@@ -14,7 +14,7 @@ al pendrive y liberar el espacio. Sin perder nunca un archivo.
 [![Contributors](https://img.shields.io/github/contributors/MateoDi9z/pen-app)](https://github.com/MateoDi9z/pen-app/graphs/contributors)
 [![Last commit](https://img.shields.io/github/last-commit/MateoDi9z/pen-app)](https://github.com/MateoDi9z/pen-app/commits/master)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Plataformas](https://img.shields.io/badge/escritorio-macOS%20%7C%20Windows%20%7C%20Linux-blue)
+![Plataformas](https://img.shields.io/badge/Desktop-macOS%20%7C%20Windows%20%7C%20Linux-blue)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust)
 ![Svelte](https://img.shields.io/badge/Svelte-5-FF3E00?logo=svelte&logoColor=white)
