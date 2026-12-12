@@ -2,6 +2,12 @@
 
 > Estado: **aprobado** · 2026-12-03 · v1 implementada (rama `feat/v1`)
 
+**Extensión de escritorio:** el [diseño multiplataforma](superpowers/specs/2026-12-11-soporte-multiplataforma-design.md)
+amplía el alcance original a macOS, Windows y Linux de 64 bits. En este documento histórico,
+«Mac» representa el equipo de trabajo; las claves persistidas `mac_root` y `mac` conservan sus
+nombres para leer préstamos anteriores. El catálogo sigue siendo local. Para requisitos,
+formatos de disco, instalación, actualizaciones firmadas y verificación, ver [Plataformas](PLATAFORMAS.md).
+
 ## 1. Qué es y por qué
 
 Todo el desarrollo vive en un pendrive. La Mac tiene poco disco (228 GB, ~17 GB libres hoy) y
@@ -340,8 +346,6 @@ archivos ignorados, un `dist/` sin versionar, lo que sea). Solo se excluye lo de
   lado donde está. Desde ahí se listan (`git worktree list`) y se borran con
   `git worktree remove --force`, previa confirmación. Si la carpeta ya no existe se borra solo el
   registro; si existe, tiene que estar dentro de la raíz de ese lado (guarda del motor).
-- Al migrar la biblioteca, un worktree borrado a mano (registro sin carpeta) se ignora, y una
-  carpeta cuyo registro se borró se mueve como una carpeta más: no frenan la migración.
 
 ## 14. Detección del pendrive
 
@@ -463,16 +467,10 @@ En `~/Library/Application Support/<identifier>/`:
 - `state.json`: estado de cada repo.
 - `snapshots/<proyecto>/<repo>/snapshot.json`: fotos (el repo puede ser una ruta anidada o `.`).
 - `logos/`, `logs/<proyecto>/<repo>/setup.log`.
-- `migration.json`: intención de migración pendiente, con rutas, identidad y worktrees internos.
 
-En Ajustes se puede migrar explícitamente la raíz anterior completa a `penapp/workdir`, en el mismo
-volumen, y se prepara `penapp/vault`. El intent se guarda antes del rename y un marcador identifica
-el árbol movido; al arrancar se repara y se adopta solo el destino identificado. Si no se puede
-comprobar, se conserva el intent y no se reconcilia ni se purga staging. Se bloquean préstamos,
-copias en ambos lados, trabajos y preparaciones. Los worktrees fuera de su repo bloquean la migración.
-Cada escritura de reparación de worktrees tras migrar comprueba antes que el volumen siga siendo el
-mismo (montaje y dispositivo); si falla, el intent se conserva y el próximo arranque lo reintenta.
-La elección del volumen en bienvenida todavía no está implementada.
+Vault necesita que la carpeta del pendrive sea `<disco>/penapp/workdir`; los ZIP van en
+`<disco>/penapp/vault`. Hay que elegir esa carpeta al configurar el disco: PENAPP no la crea ni
+mueve bibliotecas con otro formato.
 
 **Vault** (`penapp/vault/<id>.zip`, manual, un proyecto entero del pendrive o uno de sus repos):
 - El id de Vault es el del proyecto (`p`) o la clave del repo (`p/ruta`); en disco (ZIP y staging)

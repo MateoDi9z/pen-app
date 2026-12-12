@@ -2,7 +2,7 @@
 //! Solo lee: nada se ejecuta acá.
 
 use crate::config::Step;
-use crate::engine::Excludes;
+use crate::engine::{Excludes, platform::real_directory};
 use std::path::Path;
 
 const MAX_REPO_DEPTH: usize = 4;
@@ -12,7 +12,7 @@ const MAX_LOCK_DEPTH: usize = 3;
 fn subdirs(dir: &Path) -> Vec<(String, std::path::PathBuf)> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     rd.flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| e.metadata().is_ok_and(|m| real_directory(&m)))
         .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
         .collect()
 }
@@ -187,6 +187,20 @@ mod tests {
         fs::create_dir_all(p.join("real/.git")).unwrap();
         std::os::unix::fs::symlink(p.join("real"), p.join("link")).unwrap();
         assert_eq!(scan_repos(p, &Excludes::default()), vec!["real"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scan_does_not_follow_junctions() {
+        let t = tempfile::tempdir().unwrap();
+        let project = t.path().join("project");
+        fs::create_dir_all(t.path().join("outside/.git")).unwrap();
+        fs::create_dir(&project).unwrap();
+        let result = std::process::Command::new(std::env::var_os("COMSPEC").unwrap())
+            .args(["/D", "/C", "mklink", "/J", "linked", "..\\outside"])
+            .current_dir(&project).output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(scan_repos(&project, &Excludes::default()).is_empty());
     }
 
     #[test]

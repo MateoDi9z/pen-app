@@ -49,7 +49,7 @@ pub struct Env {
 pub fn env(project: &str, repo: &str) -> Env {
     let tmp = tempfile::tempdir().unwrap();
     // /var -> /private/var en macOS: canonicalizar para que las comparaciones sean consistentes.
-    let root = tmp.path().canonicalize().unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap();
     let (mac, drive) = (root.join("mac"), root.join("drive"));
     fs::create_dir_all(&mac).unwrap();
     fs::create_dir_all(&drive).unwrap();

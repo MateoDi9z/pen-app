@@ -2,6 +2,7 @@
   import { ask, open } from '@tauri-apps/plugin-dialog'
   import { archiveProject, cloneRepo, removeProject, saveProject, scanProject, setRepos, suggestSteps, type Step } from '../api'
   import { refresh, store } from '../store.svelte'
+  import { relativeFolder } from '../format'
   import Modal from './Modal.svelte'
   import StepsEditor from './StepsEditor.svelte'
 
@@ -19,7 +20,7 @@
     (existing?.repos ?? []).map((r) => ({
       path: r.path,
       name: r.name ?? '',
-      where: r.location === 'mac' ? 'Mac' : r.location === 'drive' ? 'pendrive' : r.location === 'both' ? 'los dos' : 'no lo encuentro ahora',
+      where: r.location === 'mac' ? 'equipo' : r.location === 'drive' ? 'pendrive' : r.location === 'both' ? 'los dos' : 'no lo encuentro ahora',
       checked: true,
       steps: r.steps.map((s) => ({ ...s })),
       wt: r.steps_in_worktrees,
@@ -34,15 +35,10 @@
   let cloneMac = $state(disk?.status !== 'connected')
   let cloning = $state(false)
 
-  const rel = (p: string, root: string) => {
-    const r = root.replace(/\/+$/, '')
-    return p.startsWith(r + '/') ? p.slice(r.length + 1).replace(/\/+$/, '') : null
-  }
-
   async function pickDir() {
     const p = await open({ directory: true, defaultPath: disk?.root ?? view.mac_root })
     if (typeof p !== 'string') return
-    const r = (disk && rel(p, disk.root)) ?? rel(p, view.mac_root)
+    const r = (disk && relativeFolder(p, disk.root)) ?? relativeFolder(p, view.mac_root)
     if (r) {
       dir = r
       error = ''
@@ -88,7 +84,7 @@
       const found = await scanProject(await ensureSaved())
       const next: Item[] = items.map((i) => ({ ...i, where: 'no lo encuentro ahora' }))
       for (const f of found) {
-        const where = f.on_mac && f.on_drive ? 'los dos' : f.on_mac ? 'Mac' : 'pendrive'
+        const where = f.on_mac && f.on_drive ? 'los dos' : f.on_mac ? 'equipo' : 'pendrive'
         const cur = next.find((i) => i.path === f.path)
         if (cur) cur.where = where
         else next.push({ path: f.path, name: '', where, checked: true, steps: f.steps, wt: true })
@@ -162,7 +158,7 @@
 
 <Modal title={existing ? 'Editar proyecto' : 'Nuevo proyecto'} onclose={cancel}>
   <label>Nombre <input type="text" bind:value={name} /></label>
-  <label>Carpeta (dentro del pendrive o de la Mac)
+  <label>Carpeta (dentro del pendrive o del equipo)
     <span class="field"><input type="text" bind:value={dir} /><button onclick={pickDir}>Elegir…</button></span>
   </label>
   <div class="field">
@@ -177,7 +173,7 @@
     <input type="text" placeholder="URL de git para clonar" aria-label="URL de git para clonar" bind:value={url} />
     <select aria-label="Dónde clonar" bind:value={cloneMac}>
       <option value={false} disabled={disk?.status !== 'connected'}>en {disk?.name ?? 'el pendrive'}</option>
-      <option value={true}>en la Mac</option>
+      <option value={true}>en el equipo</option>
     </select>
     <button disabled={busy || !name.trim() || !dir.trim() || !url.trim()} onclick={clone}>{cloning ? 'Clonando…' : 'Clonar'}</button>
   </div>

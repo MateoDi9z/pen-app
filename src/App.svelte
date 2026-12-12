@@ -14,7 +14,7 @@
   import WorktreesDialog from './lib/components/WorktreesDialog.svelte'
   import OrderDialog from './lib/components/OrderDialog.svelte'
   import Modal from './lib/components/Modal.svelte'
-  import { tabWithin } from './lib/keyboard'
+  import { isMac, MOD, modKey, SHIFT, tabWithin } from './lib/keyboard'
 
   onMount(() => {
     start()
@@ -25,11 +25,12 @@
   function shortcut(e: KeyboardEvent) {
     if (!store.view || store.dialog || e.defaultPrevented || e.isComposing) return
     if (e.key === 'Tab') return tabWithin(document.body, e)
-    if (e.repeat || e.altKey || e.ctrlKey) return
+    if (e.repeat || e.altKey || (isMac ? e.ctrlKey : e.metaKey)) return
+    const mod = modKey(e)
     const target = e.target instanceof HTMLElement ? e.target : null
     if (target?.closest('input:not([type=checkbox]), textarea, [contenteditable=true]')) return
     const key = e.key.toLowerCase()
-    if (!e.metaKey && !e.shiftKey && (key === 'j' || key === 'k') && target?.closest('article')) {
+    if (!mod && !e.shiftKey && (key === 'j' || key === 'k') && target?.closest('article')) {
       const projects = Array.from(target.closest('section')?.querySelectorAll<HTMLButtonElement>('article .name') ?? [])
       const index = projects.findIndex(button => button.closest('article')?.contains(target))
       if (index < 0) return
@@ -37,7 +38,7 @@
       projects[index + (key === 'j' ? 1 : -1)]?.focus()
       return
     }
-    if (e.metaKey && !e.shiftKey && (key === '1' || key === '2')) {
+    if (mod && !e.shiftKey && (key === '1' || key === '2')) {
       const column = document.getElementById(key === '1' ? 'column-mac' : 'column-drive')
       if (!column) return
       e.preventDefault()
@@ -46,10 +47,10 @@
       return
     }
     let id: string
-    if (!e.metaKey && key === '?') id = 'shortcuts'
-    else if (e.metaKey && !e.shiftKey && key === 'n') id = 'new-project'
-    else if (e.metaKey && !e.shiftKey && key === ',') id = 'settings'
-    else if (e.metaKey && e.shiftKey && key === 'o') id = 'order-projects'
+    if (!mod && key === '?') id = 'shortcuts'
+    else if (mod && !e.shiftKey && key === 'n') id = 'new-project'
+    else if (mod && !e.shiftKey && key === ',') id = 'settings'
+    else if (mod && e.shiftKey && key === 'o') id = 'order-projects'
     else return
     e.preventDefault()
     document.getElementById(id)?.click()
@@ -86,13 +87,13 @@
     {:else if store.dialog?.kind === 'shortcuts'}
       <Modal title="Atajos de teclado" onclose={() => store.dialog = null}>
         <dl class="shortcuts">
-          <dt>Recorrer controles</dt><dd>Tab / ⇧ Tab</dd>
+          <dt>Recorrer controles</dt><dd>Tab / {SHIFT}Tab</dd>
           <dt>Activar un botón o marcar un repo</dt><dd>Espacio</dd>
-          <dt>Ir a la Mac / al pendrive</dt><dd>⌘ 1 / ⌘ 2</dd>
+          <dt>Ir al equipo / al pendrive</dt><dd>{MOD}1 / {MOD}2</dd>
           <dt>Proyecto siguiente / anterior en la columna</dt><dd>J / K</dd>
-          <dt>Nuevo proyecto</dt><dd>⌘ N</dd>
-          <dt>Ordenar proyectos</dt><dd>⌘ ⇧ O</dd>
-          <dt>Ajustes</dt><dd>⌘ ,</dd>
+          <dt>Nuevo proyecto</dt><dd>{MOD}N</dd>
+          <dt>Ordenar proyectos</dt><dd>{MOD}{SHIFT}O</dd>
+          <dt>Ajustes</dt><dd>{MOD},</dd>
           <dt>Cerrar un diálogo</dt><dd>Esc</dd>
           <dt>Ver estos atajos</dt><dd>?</dd>
         </dl>

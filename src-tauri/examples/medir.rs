@@ -6,7 +6,8 @@ use penapp_lib::engine::{
     Cancel, ConflictPolicy, Excludes, Progress, RepoPaths, ReturnOutcome, bring, clean_regen, fsutil::human_bytes,
     give_back, purge_dir_contents, snapshot::total_bytes,
 };
-use std::{env, fs, io::Write, path::PathBuf, process::exit, time::Instant};
+use penapp_lib::{config::Config, setup::{resolve_shell_path, run_step}};
+use std::{env, fs, io::{self, Write}, path::{Path, PathBuf}, process::exit, time::Instant};
 
 fn main() {
     let a: Vec<String> = env::args().skip(1).collect();
@@ -45,10 +46,9 @@ fn main() {
     // Como la preparación de la app: el comando corre adentro de la copia de la Mac.
     if let Some(cmd) = paso {
         let t = Instant::now();
-        let ok = std::process::Command::new("/bin/sh").arg("-c").arg(cmd).current_dir(&p.mac).status().is_ok_and(|s| s.success());
-        if !ok {
-            fail("preparar", cmd);
-        }
+        let mut log = tempfile::tempfile().unwrap_or_else(|e| fail("crear log temporal", e));
+        run_step(&p.mac, cmd, &resolve_shell_path(), &mut log, &mut |line| println!("{line}"), &cancel)
+            .unwrap_or_else(|e| fail("preparar", e));
         println!("preparar: {:>7.2} s  ({cmd})", t.elapsed().as_secs_f64());
     }
 
@@ -74,15 +74,20 @@ fn main() {
 
 /// ¿`dir` es (o está dentro de, o contiene) una carpeta que la app usa de verdad? Se lee su config.
 fn is_real(dir: &str) -> bool {
-    let home = env::var("HOME").unwrap_or_default();
-    let cfg = format!("{home}/Library/Application Support/com.penapp.desktop/config.json");
-    let Ok(v) = fs::read_to_string(cfg).map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap_or_default()) else {
-        return false;
+    let data = dirs::data_dir();
+    #[cfg(windows)]
+    let data = env::var_os("APPDATA").map(PathBuf::from).filter(|p| p.is_absolute()).or(data);
+    let data = data.unwrap_or_else(|| fail("encontrar la carpeta de datos", "no está configurada"));
+    let cfg = data.join("com.penapp.desktop/config.json");
+    let cfg: Config = match fs::read(&cfg) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| fail("leer la configuración", e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+        Err(e) => fail("leer la configuración", e),
     };
-    let mut real: Vec<String> = v["drives"].as_array().into_iter().flatten().filter_map(|d| d["root"].as_str().map(String::from)).collect();
-    real.extend(v["mac_root"].as_str().map(String::from));
-    let dir = PathBuf::from(dir);
-    real.iter().map(PathBuf::from).any(|r| dir.starts_with(&r) || r.starts_with(&dir))
+    let dir = dunce::canonicalize(Path::new(dir)).unwrap_or_else(|e| fail("verificar la carpeta de prueba", e));
+    cfg.drives.iter().map(|d| d.root.as_path()).chain([cfg.mac_root.as_path()])
+        .filter_map(|r| dunce::canonicalize(r).ok())
+        .any(|r| dir.starts_with(&r) || r.starts_with(&dir))
 }
 
 fn fail(what: &str, e: impl std::fmt::Display) -> ! {

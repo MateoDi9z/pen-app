@@ -1,7 +1,7 @@
 <script lang="ts">
   import { ask, open } from '@tauri-apps/plugin-dialog'
   import { getVersion } from '@tauri-apps/api/app'
-  import { checkUpdate, getView, installCli, migrateDrive, saveSettings, setTheme, type Theme } from '../api'
+  import { checkUpdate, installCli, saveSettings, setTheme, type Theme } from '../api'
   import { installUpdate, refresh, store } from '../store.svelte'
   import Modal from './Modal.svelte'
 
@@ -20,12 +20,9 @@
   let dirs = $state(v.excludes.dirs.join('\n'))
   let files = $state(v.excludes.files.join('\n'))
   let error = $state('')
-  let migrating = $state(false)
-  // solo si la carpeta vieja (la guardada, no la que se está editando) existe en el pendrive
-  let oldLayout = $state(v.drive.status === 'connected' && !v.drive.root.endsWith('/penapp/workdir'))
   let theme = $state(v.theme)
 
-  // se aplica al toque, sin esperar a Guardar (que se bloquea con repos en la Mac)
+  // se aplica al toque, sin esperar a Guardar (que se bloquea con repos prestados)
   async function changeTheme(t: Theme) {
     try {
       await setTheme(t)
@@ -68,9 +65,9 @@
     if (!newDirs.length && !newFiles.length) return true
     const parts = []
     if (newDirs.length)
-      parts.push(`Carpetas: ${newDirs.join(', ')}. No viajan a la Mac y al traer se borran del pendrive con todo su contenido (salvo que git versione algo adentro).`)
+      parts.push(`Carpetas: ${newDirs.join(', ')}. No viajan al equipo y al traer se borran del pendrive con todo su contenido (salvo que git versione algo adentro).`)
     if (newFiles.length)
-      parts.push(`Archivos: ${newFiles.join(', ')}. No viajan: lo que cambies en la Mac se pierde al devolver.`)
+      parts.push(`Archivos: ${newFiles.join(', ')}. No viajan: lo que cambies en el equipo se pierde al devolver.`)
     return ask(parts.join('\n\n'), { title: 'Exclusiones fuera de las de fábrica', kind: 'warning', okLabel: 'Guardar igual', cancelLabel: 'Revisar' })
   }
 
@@ -94,29 +91,13 @@
       error = String(e)
     }
   }
-
-  async function migrate() {
-    if (!(await ask('Se moverá toda la carpeta actual al nuevo formato penapp/workdir del mismo pendrive. Cerrá los procesos que usen estos archivos y devolvé todos los repos antes de continuar.', { title: 'Migrar biblioteca', kind: 'warning', okLabel: 'Migrar', cancelLabel: 'Cancelar' }))) return
-    migrating = true
-    error = ''
-    try {
-      await migrateDrive()
-      driveRoot = (await getView()).drive.root
-      oldLayout = false
-      await refresh()
-    } catch (e) {
-      error = String(e)
-    } finally {
-      migrating = false
-    }
-  }
 </script>
 
 <Modal title={welcome ? '¡Bienvenido a PENAPP!' : 'Ajustes'} onclose={close}>
   {#if welcome}
-    <p class="muted">Elegí una sola vez dónde trabajás en esta Mac y dónde guardás los proyectos en tu disco externo. Después lo podés cambiar en ⚙.</p>
+    <p class="muted">Elegí dónde trabajás en este equipo y dónde guardás los proyectos en tu disco externo. Después lo podés cambiar en ⚙.</p>
   {/if}
-  <label>Carpeta de trabajo en la Mac
+  <label>Carpeta de trabajo en el equipo
     <span class="field"><input type="text" bind:value={macRoot} /><button onclick={async () => (macRoot = (await pick(macRoot)) ?? macRoot)}>Elegir…</button></span>
   </label>
   <label>Nombre del pendrive
@@ -125,10 +106,6 @@
   <label>Carpeta de proyectos en el pendrive
     <span class="field"><input type="text" bind:value={driveRoot} /><button onclick={pickDrive}>Elegir…</button></span>
   </label>
-  {#if !welcome && oldLayout}
-    <p class="muted">Tu biblioteca usa el formato anterior. Migrala al nuevo formato antes de usar Vault.</p>
-    <button disabled={migrating} onclick={migrate}>{migrating ? 'Migrando…' : 'Migrar biblioteca…'}</button>
-  {/if}
   <label>Carpetas regenerables (no viajan y al traer se borran del pendrive), una por línea
     <textarea rows="4" bind:value={dirs}></textarea>
   </label>
@@ -163,7 +140,7 @@
   {#if error}<p class="err">{error}</p>{/if}
   {#snippet footer()}
     {#if !welcome}<button onclick={close}>Cancelar</button>{/if}
-    <button class="primary" disabled={migrating} onclick={save}>Guardar</button>
+    <button class="primary" onclick={save}>Guardar</button>
   {/snippet}
 </Modal>
 

@@ -1,10 +1,8 @@
 use super::error::{EngineError, IoCtx, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    ffi::CString,
     fs,
     io::{self, Write},
-    os::unix::ffi::OsStrExt,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -15,11 +13,12 @@ use std::{
 pub fn dir_size(dir: &Path) -> u64 {
     let (mut total, mut stack) = (0, vec![dir.to_path_buf()]);
     while let Some(d) = stack.pop() {
+        if !fs::symlink_metadata(&d).is_ok_and(|m| super::platform::real_directory(&m)) { continue; }
         let Ok(rd) = fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
             match e.metadata() {
-                Ok(m) if m.is_dir() => stack.push(e.path()),
-                Ok(m) if m.is_file() => total += m.len(),
+                Ok(m) if super::platform::real_directory(&m) => stack.push(e.path()),
+                Ok(m) if m.is_file() && !super::platform::reparse(&m) => total += m.len(),
                 _ => {}
             }
         }
@@ -31,16 +30,16 @@ pub fn dir_size(dir: &Path) -> u64 {
 pub const MARGIN: u64 = 1 << 30;
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.penapp-tmp"));
+    let tmp = path.with_file_name(format!(".{}.penapp-tmp", unique_name()));
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).at(dir)?;
     }
+    let mut f = fs::File::options().write(true).create_new(true).open(&tmp).at(&tmp)?;
     let res = (|| -> io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        fs::rename(&tmp, path)
+        drop(f);
+        super::platform::replace(&tmp, path)
     })();
     if res.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -67,16 +66,7 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 }
 
 pub fn free_bytes(path: &Path) -> Result<u64> {
-    let c = CString::new(path.as_os_str().as_bytes())
-        .map_err(|e| EngineError::Io { path: path.to_path_buf(), source: io::Error::new(io::ErrorKind::InvalidInput, e) })?;
-    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: `c` es un C string válido y `st` un puntero válido a un statfs.
-    if unsafe { libc::statfs(c.as_ptr(), st.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error()).at(path);
-    }
-    // SAFETY: statfs devolvió 0, así que inicializó `st`.
-    let st = unsafe { st.assume_init() };
-    Ok(st.f_bavail * u64::from(st.f_bsize))
+    super::platform::free_bytes(path).at(path)
 }
 
 pub fn unique_name() -> String {
@@ -105,6 +95,7 @@ mod tests {
         fs::create_dir_all(t.path().join("a/node_modules/x")).unwrap();
         fs::write(t.path().join("a/f"), [0; 10]).unwrap();
         fs::write(t.path().join("a/node_modules/x/g"), [0; 90]).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(t.path().join("a/f"), t.path().join("a/l")).unwrap();
         assert_eq!(dir_size(&t.path().join("a")), 100);
         assert_eq!(dir_size(&t.path().join("no")), 0);

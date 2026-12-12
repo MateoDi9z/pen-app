@@ -94,7 +94,6 @@ export const getView = () => invoke<View>('get_view')
 export const reorderProjects = (ids: string[]) => invoke<void>('reorder_projects', { ids })
 export const saveSettings = (macRoot: string, driveName: string, driveRoot: string, excludes: Excludes) =>
   invoke<void>('save_settings', { macRoot, driveName, driveRoot, excludes })
-export const migrateDrive = () => invoke<void>('migrate_drive')
 export const archiveProject = (id: string) => invoke<void>('archive_project', { id })
 export const retryVaultOp = (id: string) => invoke<void>('retry_vault_op', { id })
 export const restoreProject = (id: string) => invoke<void>('restore_project', { id })

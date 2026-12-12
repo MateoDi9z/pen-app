@@ -4,9 +4,9 @@
 
 # PENAPP
 
-**Tus proyectos viven en el pendrive. Trabajás en la Mac. PENAPP los mueve por vos.**
+**Tus proyectos viven en el pendrive. Trabajás en tu equipo. PENAPP los mueve por vos.**
 
-Un click para traer un repo a la Mac (con sus dependencias instaladas), otro para devolverlo
+Un click para traer un repo al equipo (con sus dependencias instaladas), otro para devolverlo
 al pendrive y liberar el espacio. Sin perder nunca un archivo.
 
 [![CI](https://github.com/MateoDi9z/pen-app/actions/workflows/ci.yml/badge.svg)](https://github.com/MateoDi9z/pen-app/actions/workflows/ci.yml)
@@ -14,7 +14,7 @@ al pendrive y liberar el espacio. Sin perder nunca un archivo.
 [![Contributors](https://img.shields.io/github/contributors/MateoDi9z/pen-app)](https://github.com/MateoDi9z/pen-app/graphs/contributors)
 [![Last commit](https://img.shields.io/github/last-commit/MateoDi9z/pen-app)](https://github.com/MateoDi9z/pen-app/commits/master)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-black?logo=apple)
+![Plataformas](https://img.shields.io/badge/escritorio-macOS%20%7C%20Windows%20%7C%20Linux-blue)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust)
 ![Svelte](https://img.shields.io/badge/Svelte-5-FF3E00?logo=svelte&logoColor=white)
@@ -25,31 +25,29 @@ al pendrive y liberar el espacio. Sin perder nunca un archivo.
 
 ## ¿Por qué?
 
-Tenés la Mac con poco disco y un pendrive con todos tus proyectos. Trabajar directo sobre el
+Tenés poco disco en el equipo y un pendrive con todos tus proyectos. Trabajar directo sobre el
 pendrive es lento (`node_modules` por USB, nunca más), y copiar a mano es una lotería: ¿cuál es la
 versión buena?, ¿me olvidé el `.env`?, ¿borré algo que no había devuelto?
 
-PENAPP resuelve eso con un modelo de **préstamo**: el repo vive en el pendrive y se lo presta a la
-Mac mientras trabajás.
+PENAPP resuelve eso con un modelo de **préstamo**: el repo vive en el pendrive y se lo presta al
+equipo mientras trabajás.
 
 ## Qué hace
 
-- ⬅️ **Traer**: copia el repo a la Mac (todo: `.env`, archivos sin commitear, lo ignorado por
+- ⬅️ **Traer**: copia el repo al equipo (todo: `.env`, archivos sin commitear, lo ignorado por
   git) salvo las carpetas regenerables (`node_modules`, `target`, `.next`, …), lo verifica y
   después borra esas carpetas pesadas del pendrive.
 - ⚙️ **Preparar solo**: instala con el lockfile congelado (`npm ci`, `bun install`, `pnpm`,
   `cargo build`, …) en segundo plano, con un loader por pasos y log en vivo.
-- ➡️ **Devolver**: copia **solo lo que cambió**, verifica la copia y recién ahí libera la Mac.
+- ➡️ **Devolver**: copia **solo lo que cambió**, verifica la copia y recién ahí libera el espacio local.
   Si algo cambió también en el pendrive, es un conflicto y te pregunta: nunca pisa en silencio.
 - 🌿 **Worktrees de git**: viajan y se re-enlazan solos.
 - 📏 **Cuánto pesa**: cada proyecto muestra lo que ocupa de cada lado.
 - ⏏️ **Expulsar** el pendrive desde la app, y si algo lo está usando, te muestra qué procesos son y
   los puede cerrar (con tu confirmación).
-- 🖥️ Abrir cualquier repo en **Finder** o en una pestaña de **Warp** con un click.
+- 🖥️ Abrir cualquier repo en el explorador de archivos o en una terminal con un click.
 - ⬆️ **Se actualiza sola**: al abrir te avisa si hay una versión nueva y la instala con un botón.
-- 👋 **Primera vez guiada**: te pide la carpeta de la Mac y la del disco externo, una sola vez.
-- 📁 **Migrar biblioteca** en Ajustes: mueve la carpeta anterior completa a `penapp/workdir` en el
-  mismo volumen y prepara `penapp/vault`. Cerrá los procesos externos y devolvé los repos antes.
+- 👋 **Primera vez guiada**: te pide la carpeta local y la del disco externo, una sola vez.
 - 🗄️ **Vault**: archivá en un ZIP del pendrive un proyecto entero (Editar proyecto) o un solo repo
   (ícono de caja en la columna del pendrive) y restauralo desde *Vault* cuando lo necesites.
 
@@ -62,20 +60,19 @@ Estas reglas no se negocian (están en [`AGENTS.md`](AGENTS.md) y cubiertas por 
    raíz y sin `..`.
 3. **Escrituras atómicas** (temporal + rename) en todo lo que se escribe en el pendrive.
 4. **El pendrive se puede desenchufar en cualquier momento**: error claro, nunca un `panic`.
-5. **Cero consumo en reposo**: detecta el pendrive con FSEvents, sin polling.
+5. **Sin sondeos en reposo**: la detección del pendrive espera notificaciones del sistema.
 6. **Ir y volver no deja nada**: ni cachés ni logs de la app (medido con 6 idas y vueltas).
 
 ## Soporte
 
-| Plataforma | Estado |
-|---|:---:|
-| macOS · Apple Silicon (M1 en adelante) | ✅ |
-| macOS · Intel | ❌ |
-| Windows | ❌ |
-| Linux | ❌ |
+| Sistema | Arquitecturas previstas | Paquete en Releases |
+|---|---|---|
+| macOS | Apple Silicon (`aarch64`), Intel (`x86_64`) | `PENAPP-<arquitectura>.app.tar.gz` |
+| Windows | ARM64 (`aarch64`), Intel/AMD (`x86_64`) | `PENAPP-<arquitectura>-setup.exe` |
+| Linux de escritorio | ARM64 (`aarch64`), Intel/AMD (`x86_64`) | `PENAPP-<arquitectura>.AppImage` |
 
-Por ahora PENAPP es solo para Mac con Apple Silicon. Si querés traerla a otra plataforma, ¡abrí
-un issue!
+La [guía de plataformas](docs/PLATAFORMAS.md) distingue los targets de build, las verificaciones
+realizadas y las pruebas físicas pendientes. Las versiones publicadas antes del port solo incluyen macOS ARM64.
 
 ## Roadmap
 
@@ -88,7 +85,7 @@ un issue!
   menos
 - [ ] 🔒 **Encriptación** de esos proyectos guardados, para que un pendrive perdido no exponga tu
   código
-- [ ] Más plataformas (Intel, Linux, Windows)
+- [ ] Validar la matriz multiplataforma con pendrives físicos
 
 ## Stack
 
@@ -101,22 +98,14 @@ un issue!
 
 ## Instalar
 
+Elegí el archivo de tu sistema y arquitectura en [Releases](https://github.com/MateoDi9z/pen-app/releases).
+En Windows ejecutá el instalador; en macOS extraé la `.app`; en Linux dale permiso de ejecución
+a la AppImage y abrila. [Instrucciones por sistema](docs/PLATAFORMAS.md#instalación).
+
 ### CLI y agentes
 
-Después de instalar `PENAPP.app` en `/Applications`, podés invocar el CLI sin
-abrir la interfaz con `/Applications/PENAPP.app/Contents/MacOS/penapp --pen --help`.
-Para tener `pen` en el PATH, tocá **Instalar comando pen** en Ajustes: crea
-`~/.local/bin/pen` apuntando a la app, sin pisar otro `pen` que ya exista. A mano es
-lo mismo:
-
-```sh
-command -v pen  # si ya existe, no lo reemplaces
-mkdir -p "$HOME/.local/bin"
-ln -s /Applications/PENAPP.app/Contents/MacOS/penapp "$HOME/.local/bin/pen"
-```
-
-Agregá `~/.local/bin` al PATH si hace falta. El enlace apunta a la app, por lo
-que sigue funcionando al actualizarla en la misma ubicación. Usá `pen list
+En **Ajustes → Instalar comando pen** la app prepara el comando sin reemplazar otro `pen`.
+Si pide agregar una carpeta al `PATH`, hacelo y abrí una terminal nueva. Usá `pen list
 [filtro]`, `pen status`, `pen init`, `pen bring <id>`, `pen return <id>` y
 `pen --help`. Usá el ID completo que muestra `pen list`. Los conflictos se
 resuelven en la app. Las consultas leen el estado guardado, que puede no reflejar
@@ -127,17 +116,10 @@ Para instalar la skill en OpenCode, copiá `skills/pen/SKILL.md` de este repo a
 en un proyecto). `pen init` agrega reglas al `AGENTS.md` del checkout sin
 necesitar la skill.
 
-```sh
-curl -fsSL https://github.com/MateoDi9z/pen-app/releases/latest/download/install.sh | sh
-```
-
-Baja la última versión ya compilada y la deja en `/Applications` (Mac con Apple Silicon). Cada
-versión está en [Releases](https://github.com/MateoDi9z/pen-app/releases), con sus cambios.
-
 ## Empezar (desarrollo)
 
-Necesitás macOS (Apple Silicon), [Rust](https://rustup.rs), [bun](https://bun.sh) y
-[just](https://github.com/casey/just).
+Necesitás [Rust](https://rustup.rs), [bun](https://bun.sh), [just](https://github.com/casey/just)
+y las [herramientas nativas de tu sistema](docs/PLATAFORMAS.md#compilar-y-probar).
 
 ```sh
 git clone https://github.com/MateoDi9z/pen-app.git
@@ -151,7 +133,7 @@ Otros comandos:
 ```sh
 just test     # tests del motor
 just check    # clippy -D warnings + svelte-check
-just build    # app empaquetada (.app / .dmg)
+just build    # app empaquetada para el sistema y la arquitectura actuales
 just medir <pendrive> <mac> <proyecto> <repo> ["comando"]   # tiempos reales, solo con carpetas de prueba
 ```
 

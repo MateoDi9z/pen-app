@@ -1,10 +1,6 @@
 //! Exclusión interproceso y transporte local privado.
-use std::fs::{self, File, OpenOptions};
-use std::hash::{Hash, Hasher};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::thread::JoinHandle;
@@ -13,31 +9,22 @@ use crate::{commands::Core, config::Config, events::{Sink, JobKind, JobResult, R
 use std::sync::Mutex;
 
 const MAX_MESSAGE: usize = 64 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
-fn directory(data: &Path) -> io::Result<PathBuf> {
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    data.canonicalize()?.hash(&mut hash);
-    // SAFETY: geteuid no recibe punteros y no modifica memoria.
-    let uid = unsafe { libc::geteuid() };
-    let dir = PathBuf::from(format!("/tmp/penapp-{uid}-{:016x}", hash.finish()));
-    match fs::DirBuilder::new().mode(0o700).create(&dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
-    let meta = fs::symlink_metadata(&dir)?;
-    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
-        return Err(io::Error::other("El directorio IPC no es privado."));
-    }
-    Ok(dir)
-}
-
-use std::os::unix::fs::DirBuilderExt;
+#[cfg(windows)]
+pub(crate) mod windows;
+#[cfg(windows)]
+use windows::{Endpoint, Listener, Stream, lock_file};
+#[cfg(unix)]
+use unix::{Endpoint, Listener, Stream, lock_file};
+#[cfg(unix)]
+mod unix;
 
 pub struct Owner {
-    _lock: File,
-    socket: PathBuf,
+    lock: Arc<File>,
+    endpoint: Endpoint,
     data: PathBuf,
+    serving: Arc<AtomicBool>,
 }
 
 impl Owner {
@@ -51,74 +38,80 @@ impl Owner {
 
     fn acquire_inner(data: &Path, wait: bool) -> io::Result<Option<Self>> {
         fs::create_dir_all(data)?;
-        let data = data.canonicalize()?;
-        let dir = directory(&data)?;
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false)
-            .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(data.join("runtime.lock"))?;
-        if !file.metadata()?.is_file() { return Err(io::Error::other("El lock no es un archivo regular.")); }
-        let mode = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
-        // SAFETY: el descriptor pertenece a file y permanece abierto en Owner.
-        if unsafe { libc::flock(file.as_raw_fd(), mode) } != 0 {
-            let e = io::Error::last_os_error();
-            if !wait && e.kind() == io::ErrorKind::WouldBlock { return Ok(None); }
-            return Err(e);
-        }
-        Ok(Some(Self { _lock: file, socket: dir.join("socket"), data }))
+        let data = dunce::canonicalize(data)?;
+        let Some(file) = lock_file(&data, wait)? else { return Ok(None) };
+        let endpoint = Endpoint::new(&data)?;
+        Ok(Some(Self { lock: Arc::new(file), endpoint, data, serving: Arc::default() }))
     }
 
     pub fn serve(&self, handler: impl Fn(String) -> String + Send + Sync + 'static) -> io::Result<Server> {
-        let lock = self._lock.try_clone()?;
-        match fs::remove_file(&self.socket) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        if self.serving.swap(true, Ordering::AcqRel) {
+            return Err(io::Error::other("Este dueño ya tiene un servidor IPC."));
         }
-        let listener = UnixListener::bind(&self.socket)?;
-        fs::set_permissions(&self.socket, fs::Permissions::from_mode(0o600))?;
+        let mut listener = match Listener::bind(&self.endpoint) {
+            Ok(listener) => listener,
+            Err(e) => {
+                self.serving.store(false, Ordering::Release);
+                return Err(e);
+            }
+        };
+        let wake = Box::new(listener.wake());
+        #[cfg(unix)]
         let stopping = Arc::new(AtomicBool::new(false));
+        #[cfg(unix)]
         let flag = stopping.clone();
         let handler = Arc::new(handler);
-        let socket = self.socket.clone();
         let thread = std::thread::spawn(move || {
             let mut clients = Vec::new();
             loop {
-                let Ok((mut stream, _)) = listener.accept() else { break };
+                let Ok(mut stream) = listener.accept() else { break };
+                #[cfg(unix)]
                 if flag.load(Ordering::Acquire) {
-                    let _ = fs::remove_file(&socket);
-                    let _ = listener.set_nonblocking(true);
+                    // Una conexión que ya estaba en cola aún debe recibir respuesta.
+                    listener.stop_accepting();
                 }
                 let handler = handler.clone();
                 clients.retain(|client: &JoinHandle<()>| !client.is_finished());
                 clients.push(std::thread::spawn(move || {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
                     if let Ok(message) = read_message(&mut stream) {
-                        let _ = write_message(&mut stream, &handler(message));
+                        let result = write_message(&mut stream, &handler(message));
+                        #[cfg(windows)]
+                        if result.is_ok() { stream.finish(); }
+                        #[cfg(unix)]
+                        let _ = result;
                     }
                 }));
             }
             for client in clients { let _ = client.join(); }
         });
-        Ok(Server { _lock: lock, socket: self.socket.clone(), stopping, thread: Some(thread) })
+        Ok(Server {
+            _lock: self.lock.clone(), serving: self.serving.clone(), wake: Some(wake), thread: Some(thread),
+            #[cfg(unix)]
+            endpoint: self.endpoint.clone(),
+            #[cfg(unix)]
+            stopping,
+        })
     }
 }
 
 pub struct Runtime {
     pub core: Arc<Core>,
-    _lock: File,
+    _lock: Arc<File>,
 }
 
 impl Runtime {
     pub fn from_loaded(owner: &Owner, data: PathBuf, config: Config, state: State, sink: Arc<dyn Sink>, notices: Vec<String>) -> io::Result<Self> {
-        if owner.data != data.canonicalize()? { return Err(io::Error::other("El lock no corresponde a los datos.")); }
+        if owner.data != dunce::canonicalize(&data)? { return Err(io::Error::other("El lock no corresponde a los datos.")); }
         let setup = Arc::new(SetupQueue::start(None, data.join("logs"), sink.clone()));
         let shared = Arc::new(Mutex::new(Shared { data_dir: data, config, state }));
         let worker = Worker::start(shared.clone(), sink.clone(), setup.clone());
-        Ok(Self { core: Arc::new(Core { admission: Mutex::new(()), shared, worker, setup, sink, notices: Mutex::new(notices), watcher: Mutex::new(None), migration_gate: Mutex::new(()) }), _lock: owner._lock.try_clone()? })
+        Ok(Self { core: Arc::new(Core { admission: Mutex::new(()), shared, worker, setup, sink, notices: Mutex::new(notices), watcher: Mutex::new(None) }), _lock: owner.lock.clone() })
     }
 
     pub fn headless(owner: &Owner, data: &Path, sink: Arc<dyn Sink>) -> io::Result<Self> {
-        if owner.data != data.canonicalize()? { return Err(io::Error::other("El lock no corresponde a los datos.")); }
+        if owner.data != dunce::canonicalize(data)? { return Err(io::Error::other("El lock no corresponde a los datos.")); }
         if !data.join("config.json").is_file() { return Err(io::Error::other("PENAPP todavía no está configurado.")); }
         let mut config = Config::load(data).map_err(io::Error::other)?;
         let mut state = State::load(data).map_err(io::Error::other)?;
@@ -139,22 +132,29 @@ impl Drop for Runtime {
 }
 
 pub struct Server {
-    _lock: File,
-    socket: PathBuf,
+    _lock: Arc<File>,
+    #[cfg(unix)]
+    endpoint: Endpoint,
+    serving: Arc<AtomicBool>,
+    #[cfg(unix)]
     stopping: Arc<AtomicBool>,
+    wake: Option<Box<dyn FnOnce() + Send + Sync>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
+        #[cfg(unix)]
         self.stopping.store(true, Ordering::Release);
-        let _ = UnixStream::connect(&self.socket);
+        if let Some(wake) = self.wake.take() { wake(); }
         if let Some(thread) = self.thread.take() { let _ = thread.join(); }
-        let _ = fs::remove_file(&self.socket);
+        #[cfg(unix)]
+        self.endpoint.cleanup();
+        self.serving.store(false, Ordering::Release);
     }
 }
 
-fn read_message(stream: &mut UnixStream) -> io::Result<String> {
+fn read_message(stream: &mut impl Read) -> io::Result<String> {
     let mut size = [0; 4];
     stream.read_exact(&mut size)?;
     let len = u32::from_be_bytes(size) as usize;
@@ -164,7 +164,7 @@ fn read_message(stream: &mut UnixStream) -> io::Result<String> {
     String::from_utf8(buf).map_err(|_| io::Error::other("Mensaje IPC inválido."))
 }
 
-fn write_message(stream: &mut UnixStream, message: &str) -> io::Result<()> {
+fn write_message(stream: &mut impl Write, message: &str) -> io::Result<()> {
     if message.len() > MAX_MESSAGE { return Err(io::Error::other("Mensaje IPC demasiado largo.")); }
     stream.write_all(&(message.len() as u32).to_be_bytes())?;
     stream.write_all(message.as_bytes())
@@ -174,13 +174,12 @@ pub fn request(data: &Path, message: &str) -> io::Result<String> {
     exchange(connect(data)?, message)
 }
 
-pub fn connect(data: &Path) -> io::Result<UnixStream> {
-    let socket = directory(data)?.join("socket");
-    UnixStream::connect(socket)
+pub fn connect(data: &Path) -> io::Result<Stream> {
+    Endpoint::new(data)?.connect()
 }
 
-pub fn exchange(mut stream: UnixStream, message: &str) -> io::Result<String> {
-    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+pub fn exchange(mut stream: Stream, message: &str) -> io::Result<String> {
+    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
     write_message(&mut stream, message)?;
     read_message(&mut stream)
 }
@@ -208,12 +207,8 @@ fn handle_inner(core: &Arc<Core>, message: &str) -> Result<String, String> {
         _ => return Err("Operación desconocida.".into()),
     };
     let (key, paths, before_mac, before_drive, rx) = {
-        let _migration = core.migration_gate.lock().unwrap_or_else(|e| e.into_inner());
         let _gate = core.admission.lock().unwrap_or_else(|e| e.into_inner());
         let sh = core.shared.lock().unwrap_or_else(|e| e.into_inner());
-        if sh.data_dir.join("migration.json").exists() {
-            return Err("Hay una migración pendiente; abrí PENAPP con el pendrive conectado.".into());
-        }
         let (p, r) = sh.config.projects.iter().flat_map(|p| p.repos.iter().map(move |r| (p, r)))
             .find(|(p, r)| repo_key(&p.id, &r.path) == id).ok_or("ID desconocido: consultá `pen list`.")?;
         if sh.config.is_archived(&p.id, &r.path) { return Err("Ese repo está archivado en Vault; restauralo desde la app.".into()); }
@@ -260,7 +255,7 @@ fn handle_inner(core: &Arc<Core>, message: &str) -> Result<String, String> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -268,7 +263,7 @@ mod tests {
     fn removing_socket_directory_does_not_release_owner_lock() {
         let t = tempfile::tempdir().unwrap();
         let owner = Owner::try_acquire(t.path()).unwrap().unwrap();
-        std::fs::remove_dir(directory(t.path()).unwrap()).unwrap();
+        std::fs::remove_dir(unix::directory(t.path()).unwrap()).unwrap();
         assert!(Owner::try_acquire(t.path()).unwrap().is_none());
         drop(owner);
     }

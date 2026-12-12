@@ -2,9 +2,52 @@ use penapp_lib::runtime::{Owner, request};
 use penapp_lib::{events::{Event, Sink}, runtime::Runtime};
 use std::sync::Arc;
 
+/// Un fork de otro test puede retener el descriptor del lock un instante, hasta su exec.
+fn acquire_after_release(data: &std::path::Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while Owner::try_acquire(data).unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "el lock no se liberó");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 struct Quiet;
 impl Sink for Quiet {
     fn emit(&self, _: Event) {}
+}
+
+#[test]
+fn owner_excludes_another_process() {
+    const DATA: &str = "PENAPP_TEST_LOCK_PATH";
+    if let Some(data) = std::env::var_os(DATA) {
+        let data = std::path::Path::new(&data);
+        assert!(Owner::try_acquire(data).unwrap().is_none());
+        assert_eq!(request(data, "otro proceso").unwrap(), "otro proceso");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let owner = Owner::try_acquire(temp.path()).unwrap().unwrap();
+    let server = owner.serve(|message| message).unwrap();
+    drop(owner);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "owner_excludes_another_process"])
+        .env(DATA, temp.path()).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    drop(server);
+    acquire_after_release(temp.path());
+}
+
+#[test]
+fn serving_twice_cannot_replace_the_live_endpoint() {
+    let temp = tempfile::tempdir().unwrap();
+    let owner = Owner::try_acquire(temp.path()).unwrap().unwrap();
+    let server = owner.serve(|_| "primero".into()).unwrap();
+    if owner.serve(|_| "segundo".into()).is_ok() {
+        // En la versión anterior el socket original desaparece y Drop se queda esperando.
+        std::mem::forget(server);
+        panic!("se reemplazó el endpoint del dueño");
+    }
+    assert_eq!(request(temp.path(), "ping").unwrap(), "primero");
 }
 
 #[test]
@@ -13,10 +56,11 @@ fn owner_excludes_another_and_releases_lock() {
     let owner = Owner::try_acquire(temp.path()).unwrap().unwrap();
     assert!(Owner::try_acquire(temp.path()).unwrap().is_none());
     drop(owner);
-    assert!(Owner::try_acquire(temp.path()).unwrap().is_some());
+    acquire_after_release(temp.path());
 }
 
 #[test]
+#[cfg(unix)]
 fn aliases_share_the_same_owner_and_socket() {
     use std::os::unix::fs::symlink;
     let temp = tempfile::tempdir().unwrap();
@@ -49,7 +93,7 @@ fn headless_restart_preserves_unverified_trash() {
     let rescue = mac.join(".penapp/rescate/copia");
     for path in [&incoming, &verified, &rescue] { std::fs::create_dir_all(path).unwrap(); }
     std::fs::write(rescue.join("archivo"), "rescate").unwrap();
-    Config { mac_root: mac.clone(), drives: vec![Drive { id: "d".into(), name: "USB".into(), root: drive }],
+    Config { mac_root: mac.clone(), drives: vec![Drive { id: "d".into(), name: "USB".into(), root: drive, volume_id: None }],
         projects: vec![Project { id: "p".into(), name: "P".into(), logo: None, drive_id: "d".into(), dir: "P".into(),
             repos: vec![Repo { path: "r".into(), name: None, steps: vec![], steps_in_worktrees: false }] }], ..Config::default() }.save(&data).unwrap();
     let mut state = State::default();
@@ -82,6 +126,38 @@ fn client_reaches_existing_owner() {
     assert_eq!(request(temp.path(), "hola").unwrap(), "respuesta: hola");
     drop(server);
     drop(owner);
+}
+
+#[test]
+fn server_accepts_another_client_while_a_reply_is_pending() {
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+    let temp = tempfile::tempdir().unwrap();
+    let owner = Owner::try_acquire(temp.path()).unwrap().unwrap();
+    let (entered, wait_entered) = mpsc::channel();
+    let (release, wait_release) = mpsc::channel();
+    let wait_release = Mutex::new(wait_release);
+    let _server = owner.serve(move |message| {
+        if message == "primero" {
+            entered.send(()).unwrap();
+            wait_release.lock().unwrap().recv().unwrap();
+        }
+        message
+    }).unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| request(temp.path(), "primero"));
+        if let Err(e) = wait_entered.recv_timeout(Duration::from_secs(3)) {
+            drop(release);
+            panic!("el primer cliente no llegó al servidor: {e}");
+        }
+        let (second, wait_second) = mpsc::channel();
+        let data = temp.path();
+        scope.spawn(move || second.send(request(data, "segundo")).unwrap());
+        let reply = wait_second.recv_timeout(Duration::from_secs(3));
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap().unwrap(), "primero");
+        assert_eq!(reply.unwrap().unwrap(), "segundo");
+    });
 }
 
 #[test]
@@ -120,7 +196,7 @@ fn headless_runtime_drains_transfer_and_clean() {
     std::fs::create_dir_all(&mac).unwrap();
     std::fs::write(drive.join("P/r/file"), "contenido").unwrap();
     std::fs::write(drive.join("P/r/node_modules/cache"), "cache").unwrap();
-    let cfg = Config { mac_root: mac.clone(), drives: vec![Drive { id: "d".into(), name: "USB".into(), root: drive.clone() }],
+    let cfg = Config { mac_root: mac.clone(), drives: vec![Drive { id: "d".into(), name: "USB".into(), root: drive.clone(), volume_id: None }],
         projects: vec![Project { id: "p".into(), name: "P".into(), logo: None, drive_id: "d".into(), dir: "P".into(),
             repos: vec![Repo { path: "r".into(), name: None, steps: vec![], steps_in_worktrees: false }] }], ..Config::default() };
     cfg.save(&data).unwrap();
@@ -147,7 +223,7 @@ fn cli_return_does_not_cancel_running_setup() {
     std::fs::create_dir_all(drive.join("P/r")).unwrap();
     std::fs::create_dir_all(&mac).unwrap();
     std::fs::write(drive.join("P/r/file"), "contenido").unwrap();
-    Config { mac_root: mac.clone(), drives: vec![Drive { id: "d".into(), name: "USB".into(), root: drive }],
+    Config { mac_root: mac.clone(), drives: vec![Drive { id: "d".into(), name: "USB".into(), root: drive, volume_id: None }],
         projects: vec![Project { id: "p".into(), name: "P".into(), logo: None, drive_id: "d".into(), dir: "P".into(),
             repos: vec![Repo { path: "r".into(), name: None, steps: vec![], steps_in_worktrees: false }] }], ..Config::default() }
         .save(&data).unwrap();
@@ -176,7 +252,7 @@ fn admission_observes_config_after_concurrent_edit() {
         std::fs::create_dir_all(drive.join(name).join("r")).unwrap();
         std::fs::write(drive.join(name).join("r/file"), name).unwrap();
     }
-    Config { mac_root: mac.clone(), drives: vec![Drive { id: "d".into(), name: "USB".into(), root: drive }],
+    Config { mac_root: mac.clone(), drives: vec![Drive { id: "d".into(), name: "USB".into(), root: drive, volume_id: None }],
         projects: vec![Project { id: "p".into(), name: "P".into(), logo: None, drive_id: "d".into(), dir: "Old".into(),
             repos: vec![Repo { path: "r".into(), name: None, steps: vec![], steps_in_worktrees: false }] }], ..Config::default() }
         .save(&data).unwrap();
@@ -194,7 +270,8 @@ fn admission_observes_config_after_concurrent_edit() {
     core.shared.lock().unwrap().config.projects[0].dir = "New".into();
     drop(gate);
     let reply = thread.join().unwrap();
-    assert!(reply.contains("New/r"), "{reply}");
+    let message: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert!(message["message"].as_str().unwrap().contains(&mac.join("New").join("r").display().to_string()), "{reply}");
     assert!(!mac.join("Old/r").exists());
     assert_eq!(std::fs::read_to_string(mac.join("New/r/file")).unwrap(), "New");
 }

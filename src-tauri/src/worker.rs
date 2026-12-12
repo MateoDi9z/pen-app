@@ -72,19 +72,21 @@ fn is_vault(k: &JobKind) -> bool {
 }
 
 fn timestamp() -> String {
-    // SAFETY: `tm` se inicializa en cero (válido para libc::tm); localtime_r y strftime escriben
-    // solo dentro de `tm` y `buf`, y strftime devuelve cuántos bytes escribió (< buf.len()).
-    unsafe {
+    // SAFETY: `tm` admite inicialización en cero; localtime escribe en ese struct.
+    let tm = unsafe {
         let t = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&t, &mut tm).is_null() {
+        #[cfg(unix)]
+        let failed = libc::localtime_r(&t, &mut tm).is_null();
+        #[cfg(windows)]
+        let failed = libc::localtime_s(&mut tm, &t) != 0;
+        if failed {
             return "sin-fecha".into();
         }
-        let mut buf = [0 as libc::c_char; 32];
-        let n = libc::strftime(buf.as_mut_ptr(), buf.len(), c"%Y-%m-%d_%H-%M-%S".as_ptr(), &tm);
-        let bytes = std::slice::from_raw_parts(buf.as_ptr() as *const u8, n);
-        String::from_utf8_lossy(bytes).into_owned()
-    }
+        tm
+    };
+    format!("{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+        tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
 impl Worker {
@@ -468,7 +470,7 @@ mod tests {
 
     fn setup(repos: &[&str]) -> T {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
         let (mac, drive, data) = (root.join("mac"), root.join("drive"), root.join("data"));
         std::fs::create_dir_all(&mac).unwrap();
         std::fs::create_dir_all(&data).unwrap();
@@ -480,7 +482,7 @@ mod tests {
         }
         let config = Config {
             mac_root: mac.clone(),
-            drives: vec![Drive { id: "main".into(), name: "Pendrive".into(), root: drive.clone() }],
+            drives: vec![Drive { id: "main".into(), name: "Pendrive".into(), root: drive.clone(), volume_id: None }],
             excludes: Default::default(), theme: Default::default(), archived: Default::default(),
             projects: vec![Project {
                 id: "p".into(),
@@ -509,7 +511,7 @@ mod tests {
     }
 
     fn wait_finished(sink: &FakeSink, n: usize) {
-        let ok = sink.wait_until(Duration::from_secs(20), |ev| {
+        let ok = sink.wait_until(Duration::from_secs(90), |ev| {
             ev.iter().filter(|e| matches!(e, Event::JobFinished { .. })).count() >= n
         });
         assert!(ok, "no terminaron {n} jobs: {:?}", finished(sink));

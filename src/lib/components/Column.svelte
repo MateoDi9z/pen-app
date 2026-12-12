@@ -16,7 +16,7 @@
   )
 </script>
 
-<section id={'column-' + side} aria-label={side === 'mac' ? 'En esta Mac' : 'Pendrive'} tabindex="-1" class:drive={side === 'drive'}>
+<section id={'column-' + side} aria-label={side === 'mac' ? 'En este equipo' : 'Pendrive'} tabindex="-1" class:drive={side === 'drive'}>
   <div class="title">
     {#if side === 'drive' && v && v.drives.length > 1}
       <select aria-label="Pendrive visible" value={disk?.id} onchange={(e) => store.selectedDriveId = e.currentTarget.value}>
@@ -29,8 +29,8 @@
     {#if side === 'mac' || (!off && disk?.id === v?.drive.id)}
       <button
         class="link"
-        title="Abrir la carpeta de proyectos en Finder"
-        aria-label="Abrir la carpeta de proyectos en Finder"
+        title="Abrir la carpeta de proyectos"
+        aria-label="Abrir la carpeta de proyectos"
         onclick={() => openRoot(side === 'mac').catch((e) => store.notices.push(String(e)))}
       >
         <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">

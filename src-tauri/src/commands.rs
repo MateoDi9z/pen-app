@@ -1,7 +1,7 @@
 //! Comandos de Tauri: la capa fina entre la UI y el motor. La lógica pura vive en funciones sobre
 //! `&mut Shared` (testeables en tempdirs); los comandos solo toman el lock y delegan.
 use crate::config::{Config, Project, Repo, Step, Theme, slug};
-use crate::drive::{DriveStatus, drive_status};
+use crate::drive::{DriveStatus, volume_of};
 use crate::engine::{
     Cancel, Excludes, RepoPaths, fsutil::{dir_size, free_bytes, write_atomic}, git::linked_worktrees, guard,
     paths::{check_rel, join_rel}, walk,
@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tauri::State as TauriState;
+#[cfg(target_os = "macos")]
 use trash::macos::{DeleteMethod, TrashContextExtMacos};
 
 const LOG_TAIL: usize = 200 * 1024;
@@ -30,8 +31,7 @@ pub struct Core {
     /// Avisos del arranque; `get_view` los entrega una sola vez.
     pub notices: Mutex<Vec<String>>,
     /// Mantiene vivo el watcher de `/Volumes`.
-    pub watcher: Mutex<Option<notify::RecommendedWatcher>>,
-    pub migration_gate: Mutex<()>,
+    pub watcher: Mutex<Option<crate::drive::VolumeWatcher>>,
 }
 
 fn lock(m: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -148,7 +148,7 @@ fn vault_items(sh: &Shared) -> Vec<VaultItem> {
 fn build_view(sh: &Shared, setup: &SetupQueue, queue: Vec<JobInfo>, notices: Vec<String>, branches: &BTreeMap<String, (Option<BranchView>, Option<BranchView>)>) -> Result<View, String> {
     let c = &sh.config;
     let drives: Vec<_> = c.drives.iter().map(|d| {
-        let status = drive_status(&d.root);
+        let status = d.status();
         DriveView {
             id: d.id.clone(),
             name: d.name.clone(),
@@ -242,16 +242,11 @@ fn any_on_mac(sh: &Shared, project: Option<&str>) -> Option<String> {
     })
 }
 
-/// Ningún repo prestado ni con copia en la Mac. Con `scope` (id de Vault: `p` o `p/repo`), solo los
-/// de ese proyecto o ese repo; sin él, toda la biblioteca (migrar).
-fn migration_preflight(sh: &Shared, scope: Option<&str>) -> Result<(), String> {
-    let in_scope = |k: &str| scope.is_none_or(|id| if id.contains('/') { k == id } else { k.starts_with(&repo_key(id, "")) });
+/// Ningún repo de `id` (de Vault: `p` o `p/repo`) prestado ni con copia en la Mac.
+fn vault_preflight(sh: &Shared, id: &str) -> Result<(), String> {
+    let in_scope = |k: &str| if id.contains('/') { k == id } else { k.starts_with(&repo_key(id, "")) };
     if sh.state.repos.iter().any(|(k, r)| in_scope(k) && matches!(r.location, Location::Mac | Location::Both)) {
-        return Err(if scope.is_some() {
-            "Hay repos prestados o con copias en ambos lados: resolvelos primero.".into()
-        } else {
-            "Hay repos prestados o con copias en ambos lados: resolvelos antes de migrar.".into()
-        });
+        return Err("Hay repos prestados o con copias en ambos lados: resolvelos primero.".into());
     }
     for p in &sh.config.projects {
         for r in p.repos.iter().filter(|r| in_scope(&repo_key(&p.id, &r.path))) {
@@ -277,8 +272,9 @@ fn no_vault_pending(dir: &Path, id: &str, suffixes: &[&str]) -> Result<(), Strin
 }
 
 /// Falla si algún proceso (que no sea PENAPP) tiene archivos abiertos bajo `dir`.
+#[cfg(unix)]
 fn no_external_activity(dir: &Path) -> Result<(), String> {
-    let out = std::process::Command::new("/usr/sbin/lsof")
+    let out = std::process::Command::new(LSOF)
         .args(["+c", "0", "-F", "pcn", "+D"])
         .arg(dir)
         .output().map_err(|e| format!("No pude comprobar procesos abiertos en {}: {e}", dir.display()))?;
@@ -287,6 +283,24 @@ fn no_external_activity(dir: &Path) -> Result<(), String> {
     }
     if !parse_lsof(&String::from_utf8_lossy(&out.stdout), std::process::id() as i32).is_empty() {
         return Err(format!("Cerrá los procesos que usan {} antes de continuar.", dir.display()));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn no_external_activity(dir: &Path) -> Result<(), String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let mut pending = vec![dir.to_owned()];
+    while let Some(path) = pending.pop() {
+        // Abrir la entrada misma, también si es una unión; no cruzarla al recorrer.
+        let handle = std::fs::OpenOptions::new().read(true).share_mode(0)
+            .custom_flags(0x02000000 | 0x00200000).open(&path)
+            .map_err(|e| format!("No pude obtener acceso exclusivo a {}: {e}", path.display()))?;
+        let metadata = handle.metadata().map_err(s)?;
+        drop(handle);
+        if metadata.is_dir() && metadata.file_attributes() & 0x400 == 0 {
+            for entry in std::fs::read_dir(&path).map_err(s)? { pending.push(entry.map_err(s)?.path()); }
+        }
     }
     Ok(())
 }
@@ -312,15 +326,15 @@ fn vault_paths(sh: &Shared, id: &str) -> Result<VaultPaths, String> {
         }
     }
     let drive = sh.config.drives.iter().find(|d| d.id == project.drive_id).ok_or("No existe el pendrive.")?;
+    drive.verify_volume().map_err(s)?;
     let root = &drive.root;
-    let volume = crate::drive::volume_of(root).ok_or("El pendrive no está en /Volumes.")?;
+    let volume = volume_of(root).ok_or("No encuentro el volumen extraíble de esta biblioteca.")?;
     if root != &volume.join("penapp/workdir") || !is_mountpoint(&volume)? {
-        return Err("Conectá y migrá el pendrive antes de usar Vault.".into());
+        return Err(format!("Para usar Vault, la carpeta del pendrive tiene que ser {}.", volume.join("penapp/workdir").display()));
     }
-    let volume_fd = std::fs::File::open(&volume).map_err(s)?;
-    crate::engine::migration::check_mount(&volume_fd, &volume).map_err(s)?;
+    crate::engine::volume::open_volume(&volume).map_err(s)?;
     let mac = sh.config.mac_root.join(&project.dir);
-    // un repo suelto: su copia en la Mac ya la revisa `migration_preflight`
+    // un repo suelto: su copia en la Mac ya la revisa `vault_preflight`
     if repo.is_none() { match std::fs::symlink_metadata(&mac) {
         Ok(m) if m.is_dir() => {
             if std::fs::read_dir(&mac).map_err(s)?.next().transpose().map_err(s)?.is_some() {
@@ -341,8 +355,7 @@ fn vault_paths(sh: &Shared, id: &str) -> Result<VaultPaths, String> {
 }
 
 fn vault_common(sh: &Shared, id: &str) -> Result<(), String> {
-    if sh.data_dir.join("migration.json").exists() { return Err("Hay una migración pendiente.".into()); }
-    migration_preflight(sh, Some(id))
+    vault_preflight(sh, id)
 }
 
 /// Tras un archivado confirmado: libera el árbol verificado (si falla solo avisa, el ZIP ya está),
@@ -430,18 +443,7 @@ fn enqueue_vault(c: &Core, kind: JobKind, id: String) -> Result<(), String> {
 }
 
 fn is_mountpoint(path: &Path) -> Result<bool, String> {
-    use std::os::unix::ffi::OsStrExt;
-    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(s)?;
-    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: name es un C string válido y stat apunta a memoria válida.
-    if unsafe { libc::statfs(name.as_ptr(), stat.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    // SAFETY: statfs inicializó stat al devolver cero.
-    let stat = unsafe { stat.assume_init() };
-    // SAFETY: f_mntonname es un array NUL-terminated provisto por statfs.
-    let mount = unsafe { std::ffi::CStr::from_ptr(stat.f_mntonname.as_ptr()) };
-    Ok(mount.to_bytes() == path.as_os_str().as_bytes())
+    Ok(whichdisk::resolve(path).map_err(s)?.relative_path().as_os_str().is_empty())
 }
 
 /// ¿Hay un Bring/Return (no Clean) en la cola? Con `project`, solo de ese proyecto.
@@ -575,6 +577,9 @@ pub fn do_save_settings(sh: &mut Shared, queue: &[JobInfo], mac_root: String, dr
     let mut cfg = sh.config.clone();
     let d = cfg.drives.first_mut().ok_or("No hay ningún disco configurado.")?;
     d.name = drive_name;
+    if d.root != drive || d.volume_id.is_none() {
+        d.volume_id = Some(crate::drive::bind_volume(&drive)?);
+    }
     d.root = drive;
     cfg.mac_root = mac;
     cfg.excludes = excludes;
@@ -720,9 +725,15 @@ pub fn do_resolve_both(m: &Mutex<Shared>, queue: &[JobInfo], project: &str, repo
             return Err(format!("No mando {} a la Papelera: ahí está la copia prestada de {who}. Devolvela primero.", p.mac.display()));
         }
         // NSFileManager y no Finder: sin osascript no hay pedido de permiso que trabe todo bajo el lock.
-        let mut bin = trash::TrashContext::default();
-        bin.set_delete_method(DeleteMethod::NsFileManager);
-        bin.delete(&p.mac).map_err(|e| format!("No pude mandar {} a la Papelera: {e}", p.mac.display()))?;
+        #[cfg(target_os = "macos")]
+        let result = {
+            let mut bin = trash::TrashContext::default();
+            bin.set_delete_method(DeleteMethod::NsFileManager);
+            bin.delete(&p.mac)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let result = trash::delete(&p.mac);
+        result.map_err(|e| format!("No pude mandar {} a la Papelera: {e}", p.mac.display()))?;
         delete_repo_data(&sh.data_dir, project, repo).map_err(s)?;
         sh.state.repos.insert(rk, RepoState { location: Location::Drive, pending_clean: vec![] });
         sh.state.save(&sh.data_dir).map_err(s)?;
@@ -753,7 +764,7 @@ fn scan_inputs(sh: &Shared, id: &str) -> Result<ScanIn, String> {
     Ok(ScanIn {
         mac_dir: c.mac_root.join(&p.dir),
         drive_dir: d.root.join(&p.dir),
-        drive_ok: drive_status(&d.root) == DriveStatus::Connected,
+        drive_ok: d.status() == DriveStatus::Connected,
         ex: c.excludes.clone(),
         configured: p.repos.clone(),
     })
@@ -806,10 +817,6 @@ pub fn on_volumes_changed(core: &Core) {
     let (warns, clean, connected) = {
         let mut guard_sh = lock(&core.shared);
         let sh = &mut *guard_sh;
-        if sh.data_dir.join("migration.json").exists() {
-            core.notice("Hay una migración pendiente: no se reconciliaron los repos.".into());
-            return;
-        }
         let mut synced = vec![];
         if crate::vault::sync_archived(&mut sh.config) {
             synced.extend(sh.config.save(&sh.data_dir).err().map(|e| e.to_string()));
@@ -819,7 +826,7 @@ pub fn on_volumes_changed(core: &Core) {
         if let Err(e) = sh.state.save(&sh.data_dir) {
             warns.push(e.to_string());
         }
-        let connected = sh.config.drives.first().is_some_and(|d| drive_status(&d.root) == DriveStatus::Connected);
+        let connected = sh.config.drives.first().is_some_and(|d| d.status() == DriveStatus::Connected);
         let clean: Vec<RepoKey> = sh
             .config
             .projects
@@ -840,6 +847,7 @@ pub fn on_volumes_changed(core: &Core) {
 }
 
 /// `warp://action/new_tab?path=…` con la ruta codificada: Warp abre una pestaña en esa carpeta.
+#[cfg(target_os = "macos")]
 fn warp_url(dir: &Path) -> String {
     let mut out = String::from("warp://action/new_tab?path=");
     for &b in dir.as_os_str().as_encoded_bytes() {
@@ -855,19 +863,9 @@ fn warp_url(dir: &Path) -> String {
 
 type Cx<'a> = TauriState<'a, Arc<Core>>;
 
-async fn blocking_any<T: Send + 'static>(core: Cx<'_>, f: impl FnOnce(&Core) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+async fn blocking<T: Send + 'static>(core: Cx<'_>, f: impl FnOnce(&Core) -> Result<T, String> + Send + 'static) -> Result<T, String> {
     let c = core.inner().clone();
     tauri::async_runtime::spawn_blocking(move || f(&c)).await.map_err(s)?
-}
-
-async fn blocking<T: Send + 'static>(core: Cx<'_>, f: impl FnOnce(&Core) -> Result<T, String> + Send + 'static) -> Result<T, String> {
-    blocking_any(core, move |c| {
-        let _gate = c.migration_gate.lock().unwrap_or_else(|e| e.into_inner());
-        if lock(&c.shared).data_dir.join("migration.json").exists() {
-            return Err("Hay una migración pendiente; reiniciá PENAPP con el pendrive conectado.".into());
-        }
-        f(c)
-    }).await
 }
 
 fn notify_repos(c: &Core, warns: Vec<String>) {
@@ -877,7 +875,7 @@ fn notify_repos(c: &Core, warns: Vec<String>) {
 
 #[tauri::command]
 pub async fn get_view(core: Cx<'_>) -> Result<View, String> {
-    blocking_any(core, |c| {
+    blocking(core, |c| {
         let config = lock(&c.shared).config.clone();
         let mut results = Vec::new();
         for p in config.projects.iter().filter(|p| !config.archived.contains(&p.id)) {
@@ -915,33 +913,6 @@ pub async fn get_view(core: Cx<'_>) -> Result<View, String> {
         build_view(&sh, &c.setup, queue, notices, &branches)
     })
     .await
-}
-
-#[tauri::command]
-pub async fn migrate_drive(core: Cx<'_>) -> Result<(), String> {
-    blocking_any(core, |c| {
-        let _gate = c.migration_gate.lock().unwrap_or_else(|e| e.into_inner());
-        c.worker.with_idle(|sh| {
-            if c.setup.busy() { return Err("Hay preparaciones en curso.".into()); }
-            migration_preflight(sh, None)?;
-            let root = &sh.config.drives.first().ok_or("No hay disco configurado.")?.root;
-            if sh.data_dir.join("migration.json").exists() && (!root.is_dir() || root.ends_with("penapp/workdir")) {
-                crate::migration::recover(&sh.data_dir, &mut sh.config).map_err(s)?;
-            } else {
-            let volume = crate::drive::volume_of(root).ok_or("La carpeta anterior no está dentro de /Volumes.")?;
-            if crate::drive::drive_status(root) != DriveStatus::Connected || !is_mountpoint(&volume)? {
-                return Err("Conectá el pendrive antes de migrar.".into());
-            }
-            crate::migration::migrate(&sh.data_dir, &mut sh.config, &volume).map_err(s)?;
-            }
-            let warnings = reconcile(&sh.config, &mut sh.state, &sh.data_dir, false);
-            sh.state.save(&sh.data_dir).map_err(s)?;
-            notify_repos(c, warnings);
-            Ok(())
-        })?;
-        c.sink.emit(Event::DriveChanged);
-        Ok(())
-    }).await
 }
 
 #[tauri::command]
@@ -1161,13 +1132,7 @@ pub async fn open_in(core: Cx<'_>, project: String, repo: String, mac: bool, fin
         if !dir.is_dir() {
             return Err(format!("No encuentro {}.", dir.display()));
         }
-        let arg = if finder { dir.into_os_string() } else { warp_url(&dir).into() };
-        let ok = std::process::Command::new("/usr/bin/open").arg(arg).status().is_ok_and(|st| st.success());
-        match (ok, finder) {
-            (true, _) => Ok(()),
-            (false, true) => Err("No pude abrir Finder.".into()),
-            (false, false) => Err("No pude abrir Warp. ¿Está instalado?".into()),
-        }
+        open_folder(&dir, finder)
     })
     .await
 }
@@ -1197,15 +1162,24 @@ pub async fn remove_worktree(core: Cx<'_>, project: String, repo: String, mac: b
 }
 
 #[tauri::command]
-/// Enlaza `~/.local/bin/pen` a la app instalada en /Applications.
+/// Instala el lanzador de pen apuntando a la ubicación persistente de la app.
 pub async fn install_cli(core: Cx<'_>) -> Result<String, String> {
-    blocking_any(core, |c| {
+    blocking(core, |c| {
+        #[cfg(target_os = "linux")]
+        let exe = std::env::var_os("APPIMAGE").map(PathBuf::from)
+            .filter(|path| path.is_absolute() && path.is_file())
+            .ok_or("Abrí PENAPP desde su archivo AppImage para instalar el comando pen.")?;
+        #[cfg(not(target_os = "linux"))]
         let exe = std::env::current_exe().map_err(s)?;
+        #[cfg(target_os = "macos")]
         if !exe.starts_with("/Applications") || !exe.to_string_lossy().contains(".app/Contents/MacOS/") {
             return Err("Instalá PENAPP en /Applications antes de instalar el comando pen.".into());
         }
-        let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("No se encontró HOME.")?;
-        crate::cli::install_pen(&exe, &home.join(".local/bin"), c.setup.shell_path())
+        #[cfg(unix)]
+        let bin = dirs::home_dir().ok_or("No se encontró la carpeta personal.")?.join(".local/bin");
+        #[cfg(windows)]
+        let bin = dirs::data_local_dir().ok_or("No se encontró la carpeta de datos locales.")?.join("PENAPP/bin");
+        crate::cli::install_pen(&exe, &bin, c.setup.shell_path())
     })
     .await
 }
@@ -1257,20 +1231,31 @@ pub async fn open_root(core: Cx<'_>, mac: bool) -> Result<(), String> {
         if !dir.is_dir() {
             return Err(format!("No encuentro {}.", dir.display()));
         }
-        let ok = std::process::Command::new("/usr/bin/open").arg(&dir).status().is_ok_and(|st| st.success());
-        if ok { Ok(()) } else { Err("No pude abrir Finder.".into()) }
+        open_folder(&dir, true)
     })
     .await
 }
 
-/// `/Volumes/<disco>` que contiene `root`; `None` si no está en un disco externo.
-fn volume_of(root: &Path) -> Option<PathBuf> {
-    let mut c = root.components();
-    match (c.next(), c.next(), c.next()) {
-        (Some(Component::RootDir), Some(Component::Normal(v)), Some(Component::Normal(name))) if v == "Volumes" => {
-            Some(Path::new("/Volumes").join(name))
-        }
-        _ => None,
+fn open_folder(dir: &Path, explorer: bool) -> Result<(), String> {
+    use std::process::Command;
+    #[cfg(target_os = "macos")]
+    {
+        let arg = if explorer { dir.as_os_str().to_owned() } else { warp_url(dir).into() };
+        if Command::new("/usr/bin/open").arg(arg).status().map_err(s)?.success() { return Ok(()); }
+        Err("No pude abrir Finder o Warp.".into())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = Command::new(if explorer { "xdg-open" } else { "x-terminal-emulator" });
+        if explorer { cmd.arg(dir); } else { cmd.current_dir(dir); }
+        cmd.spawn().map(|_| ()).map_err(|e| format!("No pude abrir la carpeta o la terminal: {e}"))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new(if explorer { "explorer.exe" } else { "cmd.exe" });
+        if explorer { cmd.arg(dir); } else { cmd.current_dir(dir).arg("/D").creation_flags(0x10); }
+        cmd.spawn().map(|_| ()).map_err(|e| format!("No pude abrir el Explorador o la terminal: {e}"))
     }
 }
 
@@ -1279,21 +1264,48 @@ fn drive_volume(c: &Core) -> Result<PathBuf, String> {
     if !c.worker.queue().is_empty() {
         return Err("Hay traslados o limpiezas en curso: esperá a que terminen para expulsar.".into());
     }
-    let root = lock(&c.shared).config.drives.first().map(|d| d.root.clone()).ok_or("No hay ningún disco configurado.")?;
-    volume_of(&root).ok_or_else(|| format!("{} no está en un disco externo.", root.display()))
+    let sh = lock(&c.shared);
+    let drive = sh.config.drives.first().ok_or("No hay ningún disco configurado.")?;
+    drive.verify_volume().map_err(s)?;
+    volume_of(&drive.root).ok_or_else(|| format!("{} no está en un disco externo.", drive.root.display()))
 }
 
+#[cfg(unix)]
 fn eject(vol: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
     let out = std::process::Command::new("/usr/sbin/diskutil")
         .arg("eject")
-        .arg(vol)
-        .output()
-        .map_err(|e| format!("No pude correr diskutil: {e}"))?;
+        .arg(vol).output().map_err(|e| format!("No pude correr diskutil: {e}"))?;
+    #[cfg(target_os = "linux")]
+    let out = {
+        let disk = whichdisk::resolve(vol).map_err(s)?;
+        if !disk.is_ejectable() || !disk.relative_path().as_os_str().is_empty() { return Err("El destino no es un volumen extraíble.".into()); }
+        std::process::Command::new("eject").arg("--").arg(disk.device()).output().map_err(|e| format!("No pude correr eject: {e}"))?
+    };
     if out.status.success() {
         return Ok(());
     }
     let why = [&out.stderr, &out.stdout].map(|b| String::from_utf8_lossy(b).trim().to_string()).into_iter().find(|t| !t.is_empty()).unwrap_or_default();
-    Err(format!("No pude expulsar {} ({why}). ¿Hay una terminal, un editor o Finder abiertos ahí?", vol.display()))
+    Err(format!("No pude expulsar {} ({why}). Cerrá las aplicaciones que lo estén usando.", vol.display()))
+}
+
+#[cfg(windows)]
+fn eject(vol: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    if !whichdisk::resolve(vol).map_err(s)?.is_ejectable() {
+        return Err("Windows no identifica este volumen como extraíble.".into());
+    }
+    let output = std::process::Command::new("powershell.exe").creation_flags(0x08000000)
+        .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("eject.ps1")])
+        .env("PENAPP_EJECT_VOLUME", vol).output().map_err(s)?;
+    if output.status.success() { Ok(()) } else {
+        Err(format!("Windows no pudo expulsar {}: {}", vol.display(), String::from_utf8_lossy(&output.stderr).trim()))
+    }
+}
+
+#[cfg(windows)]
+fn holders(_: &Path) -> Result<Vec<Holder>, String> {
+    Err("Windows informa el motivo al expulsar. Cerrá las aplicaciones que usan el disco y reintentá.".into())
 }
 
 /// Un proceso con algo abierto en el disco; `path`: el primero que tiene abierto (suele ser su carpeta).
@@ -1305,6 +1317,7 @@ pub struct Holder {
 }
 
 /// Lee la salida de `lsof -F pcn`, sin contar `me` ni pids que no sean de un proceso común.
+#[cfg(unix)]
 fn parse_lsof(out: &str, me: i32) -> Vec<Holder> {
     let mut v: Vec<Holder> = vec![];
     let mut cur = false;
@@ -1324,9 +1337,15 @@ fn parse_lsof(out: &str, me: i32) -> Vec<Holder> {
 }
 
 /// Procesos del usuario con algo abierto en `vol` (los de otros usuarios lsof no los ve).
+#[cfg(target_os = "macos")]
+const LSOF: &str = "/usr/sbin/lsof";
+#[cfg(target_os = "linux")]
+const LSOF: &str = "lsof";
+
+#[cfg(unix)]
 fn holders(vol: &Path) -> Result<Vec<Holder>, String> {
     // lsof sale con 1 cuando no encuentra nada: alcanza con lo que escribió
-    let out = std::process::Command::new("/usr/sbin/lsof")
+    let out = std::process::Command::new(LSOF)
         .args(["+c", "0", "-F", "pcn", "+f", "--"])
         .arg(vol)
         .output()
@@ -1335,6 +1354,7 @@ fn holders(vol: &Path) -> Result<Vec<Holder>, String> {
 }
 
 /// SIGTERM; a los que siguen vivos a los 3 s, SIGKILL.
+#[cfg(unix)]
 fn terminate(pids: &[i32]) {
     // SAFETY: kill(2) con pids > 1 ya filtrados (nunca 0 ni -1, que irían a grupos o a todos).
     let send = |p: i32, sig| unsafe { libc::kill(p, sig) };
@@ -1372,96 +1392,45 @@ pub async fn force_eject(core: Cx<'_>, pids: Vec<i32>) -> Result<(), String> {
     blocking(core, move |c| {
         let vol = drive_volume(c)?;
         let targets: Vec<i32> = holders(&vol)?.into_iter().map(|h| h.pid).filter(|p| pids.contains(p)).collect();
+        #[cfg(unix)]
         terminate(&targets);
+        #[cfg(windows)]
+        if !targets.is_empty() { return Err("Cerrá las aplicaciones antes de expulsar el pendrive.".into()); }
         eject(&vol)
     })
     .await
 }
 
-/// Último release publicado (lo arma `.github/workflows/release.yml`).
-const LATEST_APP: &str = "https://github.com/MateoDi9z/pen-app/releases/latest/download/PENAPP-aarch64.app.tar.gz";
-
-/// Página del último release: GitHub redirige a `…/releases/tag/vX.Y.Z` (sin el límite de la API).
-const LATEST_TAG: &str = "https://github.com/MateoDi9z/pen-app/releases/latest";
-
-/// `X.Y.Z` de una URL `…/tag/vX.Y.Z`.
-fn tag_version(url: &str) -> Option<[u64; 3]> {
-    let mut it = url.trim().rsplit_once("/tag/v")?.1.split('.').map(|n| n.parse::<u64>().ok());
-    let v = [it.next()??, it.next()??, it.next()??];
-    it.next().is_none().then_some(v)
+async fn available_update(app: &tauri::AppHandle) -> Result<Option<tauri_plugin_updater::Update>, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    if app.config().plugins.0.get("updater").and_then(|v| v["pubkey"].as_str()).is_none_or(str::is_empty) {
+        return Err("Esta compilación local no tiene actualizaciones automáticas.".into());
+    }
+    app.updater_builder().timeout(std::time::Duration::from_secs(30)).build().map_err(s)?
+        .check().await.map_err(|e| format!("No pude consultar la actualización para este equipo: {e}"))
 }
 
 #[tauri::command]
-/// La versión publicada si es más nueva que la instalada; `None` si ya está la última.
-pub async fn check_update(app: tauri::AppHandle, core: Cx<'_>) -> Result<Option<String>, String> {
-    let v = &app.package_info().version;
-    let cur = [v.major, v.minor, v.patch];
-    blocking(core, move |_| {
-        let out = std::process::Command::new("/usr/bin/curl")
-            .args(["-fsS", "--max-time", "15", "-o", "/dev/null", "-w", "%{redirect_url}", LATEST_TAG])
-            .output()
-            .map_err(s)?;
-        if !out.status.success() {
-            return Err("No pude consultar GitHub. ¿Hay internet?".into());
-        }
-        let latest = tag_version(&String::from_utf8_lossy(&out.stdout)).ok_or("No encuentro la última versión publicada.")?;
-        Ok((latest > cur).then(|| latest.map(|n| n.to_string()).join(".")))
-    })
-    .await
-}
-
-/// La `.app` que está corriendo; `None` en desarrollo (`just dev` no corre desde un bundle).
-fn running_bundle(exe: &Path) -> Option<PathBuf> {
-    exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf)
-}
-
-/// Baja la última versión al lado de `bundle` (mismo disco) y la cambia por la actual con dos
-/// renames: si el segundo falla, la vieja vuelve a su lugar.
-fn install_latest(bundle: &Path) -> Result<(), String> {
-    let parent = bundle.parent().ok_or("No encuentro dónde está instalada la app.")?;
-    let tmp = parent.join(format!(".penapp-update-{}", crate::engine::fsutil::unique_name()));
-    std::fs::create_dir(&tmp).map_err(|e| format!("No puedo escribir en {}: {e}", parent.display()))?;
-    let res = (|| {
-        let ok = std::process::Command::new("/bin/sh")
-            .args(["-c", r#"/usr/bin/curl -fsSL "$1" | /usr/bin/tar -xz -C "$2""#, "sh", LATEST_APP])
-            .arg(&tmp)
-            .status()
-            .is_ok_and(|s| s.success());
-        let new = tmp.join("PENAPP.app");
-        if !ok || !new.join("Contents/MacOS").is_dir() {
-            return Err("No pude bajar la versión nueva. ¿Hay internet?".to_string());
-        }
-        let old = tmp.join("anterior.app");
-        std::fs::rename(bundle, &old).map_err(|e| format!("No pude reemplazar la app: {e}"))?;
-        if let Err(e) = std::fs::rename(&new, bundle) {
-            let _ = std::fs::rename(&old, bundle);
-            return Err(format!("No pude reemplazar la app: {e}"));
-        }
-        Ok(())
-    })();
-    let _ = std::fs::remove_dir_all(&tmp); // con la versión anterior adentro
-    res
+pub async fn check_update(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    Ok(available_update(&app).await?.map(|update| update.version))
 }
 
 #[tauri::command]
 /// Instala la última versión y abre la nueva. Solo con la cola y la preparación quietas.
 pub async fn update_app(app: tauri::AppHandle, core: Cx<'_>) -> Result<(), String> {
-    let bundle = blocking(core, |c| {
+    let update = available_update(&app).await?.ok_or("Ya tenés la última versión.")?;
+    let bytes = update.download(|_, _| {}, || {}).await.map_err(|e| format!("No pude descargar y verificar la actualización: {e}"))?;
+    blocking(core, move |c| {
+        let _admission = c.admission.lock().unwrap_or_else(|e| e.into_inner());
         if !c.worker.queue().is_empty() {
             return Err("Hay traslados en curso: esperá a que terminen para actualizar.".into());
         }
         if c.setup.busy() {
             return Err("Se está preparando un repo: esperá a que termine para actualizar.".into());
         }
-        let exe = std::env::current_exe().map_err(s)?;
-        let bundle = running_bundle(&exe).ok_or("Solo se actualiza la app instalada, no la de desarrollo.")?;
-        install_latest(&bundle)?;
-        Ok(bundle)
-    })
-    .await?;
-    std::process::Command::new("/usr/bin/open").arg("-n").arg(&bundle).spawn().map_err(s)?;
-    app.exit(0);
-    Ok(())
+        update.install(bytes).map_err(|e| format!("No pude instalar la actualización: {e}"))?;
+        app.restart()
+    }).await
 }
 
 #[tauri::command]
@@ -1485,24 +1454,22 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     #[test]
-    fn migration_refuses_both_or_lent_state() {
+    fn vault_refuses_lent_or_both_repos_in_its_scope() {
         let t = tempfile::tempdir().unwrap();
         let mut sh = Shared { data_dir: t.path().to_path_buf(), config: Config::default(), state: State::default() };
         sh.state.repos.insert("p/r".into(), RepoState { location: Location::Both, pending_clean: vec![] });
-        assert!(migration_preflight(&sh, None).is_err());
-        assert!(migration_preflight(&sh, Some("p")).is_err());
+        assert!(vault_preflight(&sh, "p").is_err());
         sh.state.repos.get_mut("p/r").unwrap().location = Location::Mac;
-        assert!(migration_preflight(&sh, None).is_err());
         // Vault solo mira su proyecto o su repo: un repo prestado de otro no lo frena.
-        assert!(migration_preflight(&sh, Some("otro")).is_ok());
-        assert!(migration_preflight(&sh, Some("p/r")).is_err());
-        assert!(migration_preflight(&sh, Some("p/otro")).is_ok());
+        assert!(vault_preflight(&sh, "otro").is_ok());
+        assert!(vault_preflight(&sh, "p/r").is_err());
+        assert!(vault_preflight(&sh, "p/otro").is_ok());
     }
 
     #[test]
     fn ordinary_directory_is_not_a_mounted_volume() {
         let t = tempfile::tempdir().unwrap();
-        assert!(!is_mountpoint(&t.path().canonicalize().unwrap()).unwrap());
+        assert!(!is_mountpoint(&dunce::canonicalize(t.path()).unwrap()).unwrap());
     }
 
     #[test]
@@ -1515,6 +1482,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn warp_url_encodes_the_path() {
         assert_eq!(warp_url(Path::new("/Volumes/Mi Disco/año")), "warp://action/new_tab?path=/Volumes/Mi%20Disco/a%C3%B1o");
     }
@@ -1526,7 +1494,7 @@ mod tests {
         for d in [&mac, &drive, &data] { fs::create_dir_all(d).unwrap(); }
         let config = Config {
             mac_root: mac.clone(),
-            drives: vec![Drive { id: "main".into(), name: "D".into(), root: drive.clone() }],
+            drives: vec![Drive { id: "main".into(), name: "D".into(), root: drive.clone(), volume_id: None }],
             excludes: Default::default(),
             theme: Default::default(), archived: Default::default(),
             projects: vec![Project { id: "p".into(), name: "P".into(), logo: None, drive_id: "main".into(), dir: "P".into(),
@@ -1542,7 +1510,7 @@ mod tests {
         let f = fx(Some(Location::Mac));
         let mut sh = f.m.lock().unwrap();
         let offline = f.drive.with_file_name("desconectado");
-        sh.config.drives.push(Drive { id: "otro".into(), name: "Otro".into(), root: offline.clone() });
+        sh.config.drives.push(Drive { id: "otro".into(), name: "Otro".into(), root: offline.clone(), volume_id: None });
         sh.config.projects[0].drive_id = "otro".into();
         let setup = SetupQueue::start(None, sh.data_dir.join("logs"), Arc::new(crate::events::testing::FakeSink::default()));
         let view = build_view(&sh, &setup, vec![], vec![], &BTreeMap::new()).unwrap();
@@ -1550,9 +1518,10 @@ mod tests {
         assert_eq!(json["drive"]["id"], "main");
         assert_eq!(json["drives"][0], json["drive"]);
         assert_eq!(json["drive"]["status"], "connected");
-        assert_eq!(json["drives"][1], serde_json::json!({
-            "id": "otro", "name": "Otro", "root": offline, "status": "disconnected", "free": null
-        }));
+        let other = &json["drives"][1];
+        assert_eq!((&other["id"], &other["name"], &other["root"], &other["free"]), (&"otro".into(), &"Otro".into(), &serde_json::json!(offline), &serde_json::Value::Null));
+        // `folder_missing` si el disco del sistema figura como extraíble (en CI de Windows, sí).
+        assert!(other["status"] == "disconnected" || other["status"] == "folder_missing", "{other}");
         assert_eq!(json["projects"][0]["drive_id"], "otro");
         assert_eq!(json["projects"][0]["repos"][0]["location"], "mac");
     }
@@ -1648,8 +1617,14 @@ mod tests {
         assert_eq!(sh.config.mac_root, f.mac);
         sh.state.repos.clear();
         assert!(do_save_settings(&mut sh, &[], "relativa".into(), "N".into(), "/b".into(), Default::default()).is_err());
-        do_save_settings(&mut sh, &[], "/a".into(), "N".into(), "/b".into(), Default::default()).unwrap();
-        assert_eq!(sh.config.drives[0].root, PathBuf::from("/b"));
+        // vincular el disco exige que la carpeta exista
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a: String = a.path().to_string_lossy().into();
+        let missing = b.path().join("no-existe").to_string_lossy().into();
+        assert!(do_save_settings(&mut sh, &[], a.clone(), "N".into(), missing, Default::default()).is_err());
+        do_save_settings(&mut sh, &[], a, "N".into(), b.path().to_string_lossy().into(), Default::default()).unwrap();
+        assert_eq!(sh.config.drives[0].root, b.path());
+        assert!(sh.config.drives[0].volume_id.is_some());
     }
     #[test] fn set_repos_rejects_removing_repo_on_mac() {
         let f = fx(Some(Location::Mac));
@@ -1702,7 +1677,8 @@ mod tests {
         let e = do_save_settings(&mut sh, &[job(JobKind::Return { use_mac: false })], "/a".into(), "N".into(), "/b".into(), Default::default()).unwrap_err();
         assert_eq!(e, "Hay traslados en curso: esperá a que terminen.");
         // Clean no bloquea
-        do_save_settings(&mut sh, &[job(JobKind::Clean)], "/a".into(), "N".into(), "/b".into(), Default::default()).unwrap();
+        let (mac, drive) = roots(&f);
+        do_save_settings(&mut sh, &[job(JobKind::Clean)], mac, "N".into(), drive, Default::default()).unwrap();
     }
     fn roots(f: &Fx) -> (String, String) {
         (f.mac.to_string_lossy().into_owned(), f.drive.to_string_lossy().into_owned())
@@ -1734,7 +1710,9 @@ mod tests {
             assert!(do_save_settings(&mut sh, &[], m.into(), "N".into(), d.into(), Default::default()).is_err(), "{m} {d}");
         }
         assert_eq!(sh.config.mac_root, f.mac);
-        do_save_settings(&mut sh, &[], "/a".into(), "N".into(), "/ab".into(), Default::default()).unwrap();
+        let sibling = f.mac.with_file_name("mac2");
+        fs::create_dir(&sibling).unwrap();
+        do_save_settings(&mut sh, &[], f.mac.display().to_string(), "N".into(), sibling.display().to_string(), Default::default()).unwrap();
     }
     #[test] fn save_settings_keeps_config_when_saving_fails() {
         let f = fx(None);
@@ -1763,6 +1741,7 @@ mod tests {
         assert!(do_save_project(&mut sh, &[], None, "x".into(), "p/R".into(), None).is_err());
         assert!(do_save_project(&mut sh, &[], None, "x".into(), ".PENAPP".into(), None).is_err());
     }
+    #[cfg(unix)]
     #[test] fn parse_lsof_reads_processes_and_skips_me_and_odd_pids() {
         let out = "p10\ncnode\nfcwd\nn/Volumes/D/app\nftxt\nn/Volumes/D/app/x\np20\ncme\nfcwd\nn/Volumes/D\np1\nclaunchd\np0\np-1\np30\nczsh\n";
         assert_eq!(parse_lsof(out, 20), vec![
@@ -1770,10 +1749,7 @@ mod tests {
             Holder { pid: 30, name: "zsh".into(), path: None },
         ]);
     }
-    #[test] fn running_bundle_only_inside_an_app() {
-        assert_eq!(running_bundle(Path::new("/Applications/PENAPP.app/Contents/MacOS/PENAPP")), Some(PathBuf::from("/Applications/PENAPP.app")));
-        assert_eq!(running_bundle(Path::new("/x/src-tauri/target/debug/penapp")), None);
-    }
+    #[cfg(target_os = "macos")]
     #[test] fn volume_of_takes_the_disk_under_volumes() {
         assert_eq!(volume_of(Path::new("/Volumes/Mi Disco/pruebas/x")), Some(PathBuf::from("/Volumes/Mi Disco")));
         assert_eq!(volume_of(Path::new("/Volumes/Mi Disco")), Some(PathBuf::from("/Volumes/Mi Disco")));
@@ -1866,13 +1842,4 @@ mod tests {
         assert_eq!(clone_dir_name(""), None);
     }
 
-    #[test]
-    fn tag_version_from_redirect() {
-        assert_eq!(tag_version("https://github.com/o/r/releases/tag/v0.12.3\n"), Some([0, 12, 3]));
-        assert_eq!(tag_version("https://github.com/o/r/releases/tag/v1.2"), None);
-        assert_eq!(tag_version("https://github.com/o/r/releases/tag/v1.2.3-beta"), None);
-        assert_eq!(tag_version("https://github.com/o/r/releases"), None);
-        assert_eq!(tag_version(""), None);
-        assert!(tag_version("…/tag/v0.10.0").unwrap() > [0, 9, 9]); // por número, no por texto
-    }
 }

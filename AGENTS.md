@@ -4,7 +4,7 @@ Guía para agentes (y personas) que trabajan en este repo. Leela antes de tocar 
 
 ## Qué es
 
-**PENAPP**: app de escritorio para macOS (Tauri 2 + Rust) que tiene la
+**PENAPP**: app de escritorio (Tauri 2 + Rust) que tiene la
 biblioteca de proyectos del usuario y mueve sus repos entre el pendrive (donde vive todo) y la Mac
 (donde se trabaja). Viaja todo (`.env`, archivos sin commitear o ignorados por git, lo que sea)
 salvo las carpetas de dependencias/cachés (`node_modules`, `target`, …). Traer copia, instala con
@@ -19,11 +19,15 @@ en el mismo cambio.
 v1 implementada (rama `feat/v1`): motor, cola de transferencias, preparación, detección del
 pendrive y UI. Falta la prueba manual con la app abierta (desenchufar a mitad, conflictos reales).
 
+Multiplataforma (rama `feat/soporte-multiplataforma`): clippy, tests y empaquetado pasan en CI en
+macOS, Windows y Linux (x86-64 y ARM64). Falta abrir la app en Windows y Linux y probar con un USB
+físico de pruebas.
+
 ## Stack
 
 - Backend: Rust (edition 2024) + Tauri 2. Frontend: Svelte 5 + TypeScript + Vite (sin SvelteKit).
 - Package manager del frontend: **bun**. Tareas: **just** (`just --list`).
-- Solo macOS (Apple Silicon).
+- Targets: macOS, Windows y Linux en x86-64 y ARM64. Requisitos y validación: [`docs/PLATAFORMAS.md`](docs/PLATAFORMAS.md).
 
 ## Mapa del repo
 
@@ -50,9 +54,9 @@ pendrive y UI. Falta la prueba manual con la app abierta (desenchufar a mitad, c
 4. **El pendrive puede desaparecer en cualquier momento.** Chequear antes de cada operación; un
    error de E/S termina en un error claro, nunca en `panic`. Nada de `unwrap()`/`expect()` en
    código de producción salvo invariantes imposibles de romper.
-5. **Cero consumo en reposo**: nada de polling ni timers; detectar el pendrive con FSEvents.
-6. **Comandos externos** (`bun`, `pnpm`, `yarn`, `cargo`, …) se corren con el PATH del shell del
-   usuario (`$SHELL -ilc`), no con el PATH de la app.
+5. **Cero sondeos en reposo**: detectar montajes y desmontajes con eventos del sistema.
+6. **Comandos externos** (`bun`, `pnpm`, `yarn`, `cargo`, …): usar el entorno del usuario,
+   con shell de login en Unix y el PATH nativo en Windows.
 7. **Tests del motor con carpetas temporales.** Nunca apuntar tests ni pruebas automáticas a
    las carpetas que la app tiene configuradas (la de la Mac y la del pendrive): ahí están los
    proyectos reales. Para probar a mano, usar carpetas de prueba aparte (ej.
@@ -84,5 +88,5 @@ Los paquetes npm `@tauri-apps/*` tienen que coincidir en major.minor con los cra
 <!-- PENAPP:BEGIN -->
 ## PENAPP
 
-Consultá `pen --help` y `pen list` para encontrar proyectos. Nunca trabajes directamente en el pendrive: trabajá en la copia de la Mac. Pedí permiso al usuario antes de devolver un proyecto. Ante errores o conflictos, no borres ni sobrescribas copias; consultá al usuario.
+Consultá `pen --help` y `pen list` para encontrar proyectos. Nunca trabajes directamente en el pendrive: trabajá en la copia local. Pedí permiso al usuario antes de devolver un proyecto. Ante errores o conflictos, no borres ni sobrescribas copias; consultá al usuario.
 <!-- PENAPP:END -->

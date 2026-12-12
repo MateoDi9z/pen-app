@@ -1,12 +1,12 @@
 use super::error::{IoCtx, Result};
 use super::git::tracked_under;
 use super::progress::Cancel;
-use super::snapshot::{Kind, Snapshot, kind_of};
+use super::snapshot::{Snapshot, kind_of};
+use super::{paths, platform};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
 };
 
@@ -56,20 +56,23 @@ impl State<'_> {
     fn visit(&mut self, rel: &str) -> Result<()> {
         self.cancel.check()?;
         let dir = if rel.is_empty() { self.root.to_path_buf() } else { self.root.join(rel) };
+        paths::real_ancestors(&dir)?;
         for entry in fs::read_dir(&dir).at(&dir)? {
             let entry = entry.at(&dir)?;
             let path = entry.path();
-            let ft = entry.file_type().at(&path)?;
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let md = entry.metadata().at(&path)?;
+            let name = entry.file_name().into_string()
+                .map_err(|_| super::EngineError::Guard(format!("ruta no UTF-8: {}", path.display())))?;
             let key = join(rel, &name);
-            if ft.is_dir() {
+            paths::check_key(&key)?;
+            if platform::real_directory(&md) {
                 if self.ex.dirs.contains(&name) {
                     self.candidates.push(key);
                 } else {
-                    self.out.snapshot.insert(key.clone(), Kind::Dir);
+                    self.out.snapshot.insert(key.clone(), kind_of(&path)?);
                     self.visit(&key)?;
                 }
-            } else if ft.is_socket() || ft.is_fifo() || ft.is_block_device() || ft.is_char_device() {
+            } else if platform::special(&md) {
                 continue;
             } else if name.ends_with(TMP_SUFFIX) {
                 self.out.stale_tmp.push(key);
@@ -119,7 +122,7 @@ impl State<'_> {
                 };
                 for (c, r) in cands.into_iter().zip(&rels) {
                     if tracked.contains(r) {
-                        self.out.snapshot.insert(c.clone(), Kind::Dir);
+                        self.out.snapshot.insert(c.clone(), kind_of(&self.root.join(&c))?);
                         self.visit(&c)?;
                     } else {
                         self.out.regen_dirs.push(c);
@@ -132,7 +135,8 @@ impl State<'_> {
 }
 
 pub fn walk(root: &Path, ex: &Excludes, cancel: &Cancel) -> Result<WalkOutput> {
-    fs::metadata(root).at(root)?;
+    platform::open_dir(root).at(root)?;
+    platform::check_access(root)?;
     let mut st = State { root, ex, cancel, out: WalkOutput::default(), candidates: vec![] };
     st.visit("")?;
     st.resolve_candidates()?;
@@ -147,17 +151,21 @@ pub fn walk(root: &Path, ex: &Excludes, cancel: &Cancel) -> Result<WalkOutput> {
 mod tests {
     use super::*;
     use crate::engine::testutil::{git, init_repo, write};
+    #[cfg(unix)]
+    use super::super::Kind;
+    #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn tmp() -> (tempfile::TempDir, PathBuf) {
         let t = tempfile::tempdir().unwrap();
-        let p = t.path().canonicalize().unwrap();
+        let p = dunce::canonicalize(t.path()).unwrap();
         (t, p)
     }
     fn run(root: &Path) -> WalkOutput {
         walk(root, &Excludes::default(), &Cancel::default()).unwrap()
     }
 
+    #[cfg(unix)]
     #[test]
     fn walk_records_kinds_sizes_and_modes() {
         let (_t, root) = tmp();
@@ -270,10 +278,11 @@ mod tests {
         assert_eq!(run(&root).regen_dirs, vec!["node_modules"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn walk_skips_sockets() {
         let t = tempfile::Builder::new().prefix("s").tempdir_in("/tmp").unwrap();
-        let root = t.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
         let _l = std::os::unix::net::UnixListener::bind(root.join("sock")).unwrap();
         write(&root, "a.txt", "1");
         let o = run(&root);

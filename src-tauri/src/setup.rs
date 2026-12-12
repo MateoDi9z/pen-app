@@ -4,38 +4,53 @@ use crate::events::{Event, RepoKey, Sink};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::process::Command;
+use std::process::Stdio;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 const MARK: &str = "__PENAPP__";
 
+#[cfg(unix)]
 fn user_shell() -> String {
-    std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into())
+    let default = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" };
+    std::env::var("SHELL").unwrap_or_else(|_| default.into())
 }
 
 /// Texto entre las dos marcas `__PENAPP__`, ignorando el ruido del shell interactivo.
+#[cfg(unix)]
 pub fn parse_marked_path(out: &str) -> Option<String> {
     let a = out.find(MARK)? + MARK.len();
     let b = a + out[a..].find(MARK)?;
     Some(out[a..b].to_string())
 }
 
+#[cfg(unix)]
 fn fallback_path() -> String {
     let cur = std::env::var("PATH").unwrap_or_default();
     let home = std::env::var("HOME").unwrap_or_default();
-    format!("{cur}:/opt/homebrew/bin:{home}/.cargo/bin:{home}/.bun/bin")
+    let homebrew = if cfg!(target_os = "macos") { ":/opt/homebrew/bin" } else { "" };
+    format!("{cur}{homebrew}:/usr/local/bin:/usr/bin:/bin:{home}/.cargo/bin:{home}/.bun/bin")
 }
 
 /// PATH del shell del usuario (una app de GUI no lo hereda). Timeout 5 s; si falla, un PATH razonable.
 pub fn resolve_shell_path() -> String {
-    try_shell_path().unwrap_or_else(fallback_path)
+    #[cfg(unix)]
+    { try_shell_path().unwrap_or_else(fallback_path) }
+    #[cfg(windows)]
+    { std::env::var("PATH").unwrap_or_default() }
 }
 
+#[cfg(unix)]
 fn try_shell_path() -> Option<String> {
     let mut child = Command::new(user_shell())
         .arg("-ilc")
@@ -90,7 +105,7 @@ pub fn classify_failure(code: Option<i32>, tail: &str, cmd: &str) -> String {
         "would have been modified by this install",
     ];
     match code {
-        Some(127) => format!(
+        Some(127 | 9009) => format!(
             "No encontré `{}`: instalalo o revisá tu PATH",
             cmd.split_whitespace().next().unwrap_or(cmd)
         ),
@@ -102,6 +117,7 @@ pub fn classify_failure(code: Option<i32>, tail: &str, cmd: &str) -> String {
     }
 }
 
+#[cfg(unix)]
 fn kill_group(pid: u32, sig: i32) {
     // SAFETY: kill(2) sobre un pgid propio (process_group(0)); no toca memoria.
     unsafe {
@@ -109,7 +125,108 @@ fn kill_group(pid: u32, sig: i32) {
     }
 }
 
-/// Corre `$SHELL -c cmd` con stdout+stderr unidos, línea a línea hacia el log y `on_line`.
+#[cfg(windows)]
+mod windows {
+    use std::{
+        io, mem::{size_of, zeroed},
+        os::windows::{io::{AsRawHandle, FromRawHandle, OwnedHandle}, process::CommandExt},
+        path::PathBuf, process::{Child, Command}, ptr::null,
+        thread, time::Duration,
+    };
+    use windows_sys::Win32::{
+        Foundation::{HANDLE, INVALID_HANDLE_VALUE},
+        System::{
+            Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next},
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+                QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+            },
+            Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
+        },
+    };
+
+    pub(super) fn shell(cmd: &str) -> Command {
+        let cmd_exe = std::env::var_os("COMSPEC").map(PathBuf::from).filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("SystemRoot").map(|p| PathBuf::from(p).join("System32/cmd.exe")))
+            .unwrap_or_else(|| PathBuf::from("cmd.exe"));
+        let mut command = Command::new(cmd_exe);
+        // /S quita las comillas exteriores; cmd analiza las comillas y operadores internos.
+        command.args(["/D", "/S", "/C"]).raw_arg(format!("\"{cmd}\""));
+        command.env("PATHEXT", std::env::var_os("PATHEXT").filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into()));
+        command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+        command
+    }
+
+    fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: el handle válido recién creado se cierra una sola vez.
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
+
+    fn check(ok: i32) -> io::Result<()> {
+        if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    pub(super) struct Job(OwnedHandle);
+
+    impl Job {
+        pub(super) fn new() -> io::Result<Self> {
+            // SAFETY: atributos por defecto y job anónimo, sin handles heredables.
+            let job = Self(owned(unsafe { CreateJobObjectW(null(), null()) })?);
+            // SAFETY: el struct de Win32 acepta cero como valor inicial.
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: el puntero al struct, su tamaño y el handle coinciden con la clase solicitada.
+            check(unsafe { SetInformationJobObject(job.0.as_raw_handle(), JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(), size_of_val(&limits) as u32) })?;
+            Ok(job)
+        }
+
+        pub(super) fn start(&self, child: &Child) -> io::Result<()> {
+            // SAFETY: ambos handles están abiertos. El shell aún no puede crear descendientes.
+            check(unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), child.as_raw_handle()) })?;
+            // std expone el handle del proceso, no el del hilo inicial suspendido.
+            // SAFETY: TH32CS_SNAPTHREAD consulta los hilos del sistema; ignora el segundo argumento.
+            let snapshot = owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) })?;
+            let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+            // SAFETY: entry tiene el tamaño requerido y pertenece a esta llamada.
+            check(unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) })?;
+            while entry.th32OwnerProcessID != child.id() {
+                entry.dwSize = size_of::<THREADENTRY32>() as u32;
+                // SAFETY: mismo handle y buffer que en Thread32First.
+                check(unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) })?;
+            }
+            // SAFETY: el PID del proceso suspendido sigue reservado por su handle.
+            let thread = owned(unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) })?;
+            // SAFETY: handle abierto con permiso para reanudar el hilo.
+            if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        pub(super) fn cancel(&self) -> io::Result<()> {
+            // SAFETY: el handle pertenece al job que contiene el shell y sus descendientes.
+            check(unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) })?;
+            loop {
+                let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+                // SAFETY: el buffer y tamaño coinciden con la clase solicitada.
+                check(unsafe { QueryInformationJobObject(self.0.as_raw_handle(), JobObjectBasicAccountingInformation,
+                    (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                    size_of_val(&info) as u32, std::ptr::null_mut()) })?;
+                if info.ActiveProcesses == 0 { return Ok(()); }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+/// Corre el shell del sistema con stdout+stderr unidos, línea a línea hacia el log y `on_line`.
 pub fn run_step(
     cwd: &Path,
     cmd: &str,
@@ -119,23 +236,35 @@ pub fn run_step(
     cancel: &Cancel,
 ) -> std::result::Result<(), String> {
     let io_err = |e: std::io::Error| format!("No pude correr `{cmd}`: {e}");
+    if cancel.is_cancelled() {
+        return Err("Cancelado".into());
+    }
     let _ = writeln!(log, "$ {cmd}   (en {})", cwd.display());
     let (reader, writer) = std::io::pipe().map_err(io_err)?;
     let writer2 = writer.try_clone().map_err(io_err)?;
-    let mut command = Command::new(user_shell());
+    #[cfg(unix)]
+    let mut command = {
+        let mut command = Command::new(user_shell());
+        command.arg("-c").arg(cmd).process_group(0);
+        command
+    };
+    #[cfg(windows)]
+    let (mut command, job) = (windows::shell(cmd), windows::Job::new().map_err(io_err)?);
     command
-        .arg("-c")
-        .arg(cmd)
         .current_dir(cwd)
         .env("PATH", path_env)
         .stdin(Stdio::null())
         .stdout(writer)
-        .stderr(writer2)
-        .process_group(0);
+        .stderr(writer2);
     let spawned = command.spawn();
     drop(command); // suelta las copias del writer para que llegue el EOF
     let mut child = spawned.map_err(io_err)?;
-    let pid = child.id();
+    #[cfg(windows)]
+    if let Err(e) = job.start(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io_err(e));
+    }
 
     let (tx, rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
@@ -172,15 +301,19 @@ pub fn run_step(
             Err(RecvTimeoutError::Disconnected) => disconnected = true,
         }
         if cancel.is_cancelled() {
-            kill_group(pid, libc::SIGTERM);
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(50));
+            #[cfg(unix)]
+            {
+                kill_group(child.id(), libc::SIGTERM);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                // El shell puede haber salido mientras sus hijos siguen en el grupo.
+                kill_group(child.id(), libc::SIGKILL);
             }
-            if matches!(child.try_wait(), Ok(None)) {
-                kill_group(pid, libc::SIGKILL);
-                let _ = child.wait();
-            }
+            #[cfg(windows)]
+            job.cancel().map_err(io_err)?;
+            let _ = child.wait();
             return Err("Cancelado".into());
         }
         match child.try_wait() {
@@ -193,6 +326,8 @@ pub fn run_step(
             std::thread::sleep(Duration::from_millis(50));
         }
     };
+    #[cfg(windows)]
+    drop(job);
     // Se junta lo ya escrito; sin join: un nieto en segundo plano puede retener el pipe.
     let deadline = Instant::now() + Duration::from_millis(300);
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
@@ -420,6 +555,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn parse_marked_path_ignores_shell_noise() {
         assert_eq!(parse_marked_path("motd\n__PENAPP__/a:/b__PENAPP__\n").as_deref(), Some("/a:/b"));
         assert_eq!(parse_marked_path("nada"), None);
@@ -463,7 +599,8 @@ mod tests {
 
     #[test]
     fn run_step_logs_and_streams_lines() {
-        let (r, log, n) = run("echo hola; echo chau 1>&2", &Cancel::default());
+        let cmd = if cfg!(windows) { "echo hola& echo chau 1>&2" } else { "echo hola; echo chau 1>&2" };
+        let (r, log, n) = run(cmd, &Cancel::default());
         assert!(r.is_ok());
         assert!(log.contains("hola") && log.contains("chau"));
         assert_eq!(n, 2);
@@ -476,6 +613,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn run_step_cancel_kills_children_fast() {
         let cancel = Cancel::default();
         let c2 = cancel.clone();
@@ -490,6 +628,35 @@ mod tests {
     }
 
     #[test]
+    fn cancel_also_kills_child_that_ignores_term() {
+        let t = tempfile::tempdir().unwrap();
+        let marker = t.path().join("child-finished");
+        let ready = t.path().join("ready");
+        let cancel = Cancel::default();
+        let c = cancel.clone();
+        let ready2 = ready.clone();
+        let canceller = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !ready2.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            c.cancel();
+        });
+        let mut log = File::create(t.path().join("log")).unwrap();
+        let cmd = if cfg!(windows) {
+            // ping es un proceso hijo de cmd; PowerShell tarda demasiado en arrancar en CI.
+            "type nul > ready & ping -n 3 127.0.0.1 > nul & type nul > child-finished".into()
+        } else {
+            format!("(trap '' TERM; touch '{}'; sleep 2; touch '{}') & wait", ready.display(), marker.display())
+        };
+        assert_eq!(run_step(t.path(), &cmd, &path_env(), &mut log, &mut |_| {}, &cancel), Err("Cancelado".into()));
+        canceller.join().unwrap();
+        assert!(ready.exists());
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!marker.exists(), "el proceso hijo sobrevivió a la cancelación");
+    }
+
+    #[test]
     fn classify_failure_messages() {
         assert_eq!(
             classify_failure(Some(127), "zsh: command not found: yarn", "yarn install --frozen-lockfile"),
@@ -501,6 +668,20 @@ mod tests {
         let berry = "YN0028: │ The lockfile would have been modified by this install, which is explicitly forbidden.";
         assert!(classify_failure(Some(1), berry, "yarn install --immutable").contains("lockfile no coincide"));
         assert!(classify_failure(None, "", "x").contains("señal"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_step_finds_cmd_script_via_path_and_pathext() {
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join("bin con espacios");
+        fs::create_dir(&bin).unwrap();
+        fs::write(bin.join("penapp-test.cmd"), "@echo encontrado\r\n").unwrap();
+        let mut log = File::create(t.path().join("log")).unwrap();
+        let mut lines = Vec::new();
+        run_step(t.path(), "penapp-test", bin.to_str().unwrap(), &mut log,
+            &mut |line| lines.push(line.to_owned()), &Cancel::default()).unwrap();
+        assert_eq!(lines, ["encontrado"]);
     }
 
     fn key() -> RepoKey {
@@ -550,7 +731,8 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let sink = Arc::new(FakeSink::default());
         let q = SetupQueue::start(Some(path_env()), t.path().join("logs"), sink.clone());
-        q.enqueue(key(), vec![(t.path().to_path_buf(), "sleep 30".into())]);
+        let cmd = if cfg!(windows) { "powershell.exe -NoProfile -Command \"Start-Sleep -Seconds 30\"" } else { "sleep 30" };
+        q.enqueue(key(), vec![(t.path().to_path_buf(), cmd.into())]);
         wait_for(&q, |s| matches!(s, SetupStatus::Running { .. }), 5);
         q.cancel(&key());
         let s = wait_for(&q, |s| matches!(s, SetupStatus::Failed { .. }), 5);

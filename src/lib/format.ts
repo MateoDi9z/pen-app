@@ -6,3 +6,12 @@ export function humanBytes(n: number): string {
   if (n < GB) return `${Math.floor(n / MB)} MB`
   return `${(n / GB).toFixed(1)} GB`.replace('.', ',')
 }
+
+export function relativeFolder(path: string, root: string): string | null {
+  if (/^(?:[a-z]:|\\\\)/i.test(root)) {
+    path = path.replaceAll('\\', '/')
+    root = root.replaceAll('\\', '/')
+  }
+  const prefix = root.replace(/\/+$/, '') + '/'
+  return path.startsWith(prefix) ? path.slice(prefix.length).replace(/\/+$/, '') || null : null
+}
