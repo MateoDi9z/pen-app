@@ -2,6 +2,15 @@ use penapp_lib::runtime::{Owner, request};
 use penapp_lib::{events::{Event, Sink}, runtime::Runtime};
 use std::sync::Arc;
 
+/// Un fork de otro test puede retener el descriptor del lock un instante, hasta su exec.
+fn acquire_after_release(data: &std::path::Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while Owner::try_acquire(data).unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "el lock no se liberó");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 struct Quiet;
 impl Sink for Quiet {
     fn emit(&self, _: Event) {}
@@ -25,7 +34,7 @@ fn owner_excludes_another_process() {
         .env(DATA, temp.path()).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
     drop(server);
-    assert!(Owner::try_acquire(temp.path()).unwrap().is_some());
+    acquire_after_release(temp.path());
 }
 
 #[test]
@@ -47,7 +56,7 @@ fn owner_excludes_another_and_releases_lock() {
     let owner = Owner::try_acquire(temp.path()).unwrap().unwrap();
     assert!(Owner::try_acquire(temp.path()).unwrap().is_none());
     drop(owner);
-    assert!(Owner::try_acquire(temp.path()).unwrap().is_some());
+    acquire_after_release(temp.path());
 }
 
 #[test]

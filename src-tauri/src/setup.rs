@@ -644,7 +644,8 @@ mod tests {
         });
         let mut log = File::create(t.path().join("log")).unwrap();
         let cmd = if cfg!(windows) {
-            r#"powershell.exe -NoProfile -NonInteractive -Command "New-Item ready | Out-Null; Start-Sleep -Seconds 2; New-Item child-finished | Out-Null""#.into()
+            // ping es un proceso hijo de cmd; PowerShell tarda demasiado en arrancar en CI.
+            "type nul > ready & ping -n 3 127.0.0.1 > nul & type nul > child-finished".into()
         } else {
             format!("(trap '' TERM; touch '{}'; sleep 2; touch '{}') & wait", ready.display(), marker.display())
         };
